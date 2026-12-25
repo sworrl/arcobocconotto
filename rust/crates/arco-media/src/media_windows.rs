@@ -71,7 +71,11 @@ mod imp {
         let s = best?;
         let raw_app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
         let pb = s.GetPlaybackInfo().ok()?;
-        let is_playing = pb.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let status = pb.PlaybackStatus().ok()?;
+        let is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let is_open = !raw_app.is_empty()
+            && status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed
+            && status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped;
         let tl = s.GetTimelineProperties().ok();
         let pos_ms = tl.as_ref().and_then(|t| t.Position().ok()).map(|ts| ts.Duration / 10_000).unwrap_or(0);
         let dur_ms = tl.as_ref().and_then(|t| t.EndTime().ok()).map(|ts| ts.Duration / 10_000).unwrap_or(0);
@@ -93,7 +97,7 @@ mod imp {
         Some(ObservedMedia {
             app: app_clean,
             device_name: String::new(),
-            is_open: !raw_app.is_empty(),
+            is_open,
             is_playing,
             title,
             artist,
@@ -189,18 +193,18 @@ mod imp {
                             .and_then(|op| await_op(op).ok());
                     }
                     if let Some(ref m) = mgr {
-                        if let Some(obs) = poll_gsmtc_session(m) {
-                            let sig = format!("{}|{}|{}|{}", obs.app, obs.is_playing, obs.title, obs.artist);
+                        let polled = poll_gsmtc_session(m);
+                        *lg.lock().unwrap() = (polled.clone(), Instant::now());
+                        if let Some(obs) = polled {
+                            let sig = format!("{}|{}|{}|{}|{}", obs.app, obs.is_open, obs.is_playing, obs.title, obs.artist);
                             if sig != last_sig || (obs.is_playing && last_emit.elapsed() >= Duration::from_millis(1500)) || last_emit.elapsed() >= Duration::from_secs(5) {
                                 last_sig = sig;
                                 last_emit = Instant::now();
-                                *lg.lock().unwrap() = (Some(obs.clone()), Instant::now());
                                 on_g(obs);
                             }
                         } else if last_sig != "NONE" || last_emit.elapsed() >= Duration::from_secs(5) {
                             last_sig = "NONE".to_string();
                             last_emit = Instant::now();
-                            *lg.lock().unwrap() = (None, Instant::now());
                             on_g(ObservedMedia { source: "windows_gsmtc", ..Default::default() });
                         }
                     }
@@ -218,24 +222,28 @@ mod imp {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(450));
                 let (open, title_str) = probe_spotify_window_title();
-                let g_fresh = {
+                let (g_fresh, g_playing) = {
                     let g = last_gsmtc.lock().unwrap();
-                    g.1.elapsed() < Duration::from_millis(2500)
-                        && g.0.as_ref().map(|m| m.is_open).unwrap_or(false)
+                    let fresh = g.1.elapsed() < Duration::from_millis(2500)
+                        && g.0.as_ref().map(|m| m.is_open).unwrap_or(false);
+                    let playing = g.0.as_ref().map(|m| m.is_playing).unwrap_or(false);
+                    (fresh, playing)
                 };
                 if g_fresh {
-                    if open && title_str != prev_title && title_str.contains(" - ") {
+                    if open && title_str != prev_title {
                         prev_title = title_str.clone();
-                        if let Some((artist, track)) = title_str.split_once(" - ") {
-                            on_update(ObservedMedia {
-                                app: "Spotify".to_string(),
-                                is_open: true,
-                                is_playing: true,
-                                artist: artist.trim().to_string(),
-                                title: track.trim().to_string(),
-                                source: "spotify_window_fast",
-                                ..Default::default()
-                            });
+                        if g_playing && title_str.contains(" - ") {
+                            if let Some((artist, track)) = title_str.split_once(" - ") {
+                                on_update(ObservedMedia {
+                                    app: "Spotify".to_string(),
+                                    is_open: true,
+                                    is_playing: true,
+                                    artist: artist.trim().to_string(),
+                                    title: track.trim().to_string(),
+                                    source: "spotify_window_fast",
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                     continue;

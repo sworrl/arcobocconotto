@@ -170,7 +170,7 @@ Usage:
   rgbctl list                            List all registered effects and themes
   rgbctl status                          Show full rig status (hardware, weather, game, music)
   rgbctl notify [color] [--style S] [--zones Z] [--duration MS]
-  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|trigger|theme]
+  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme]
   rgbctl weather [status|alert|clear]
   rgbctl games [list|scan|preview|roms]
   rgbctl areas                           Show keyboard, exhaust, and 8BitDo controller status
@@ -507,6 +507,7 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                     let on = matches!(args[2].to_lowercase().as_str(), "on" | "true" | "1" | "yes" | "enable" | "enabled");
                     json!({"auto_music_mode": on})
                 }
+                "deadband" | "pause_deadband" if args.len() > 2 => json!({"pause_deadband_sec": args[2].parse::<f64>()?}),
                 "trigger" if args.len() > 2 => json!({"trigger_mode": args[2].to_lowercase()}),
                 "theme" if args.len() > 2 => json!({"selected_theme": args[2].to_lowercase()}),
                 "loopback" | "room_mic" | "line_in" | "spotify_connect" => json!({"capture_source": sub}),

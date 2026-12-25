@@ -233,8 +233,8 @@ impl EffectEngine {
             inner.previous_effect = prev.clone();
             inner.previous_args = prev_args.clone();
         }
-        if is_transient_effect(&st.active_effect) {
-            if !prev.is_empty() && !is_transient_effect(&prev) && has_effect(&prev) {
+        if is_transient_effect(&st.active_effect) || is_dedicated_music_effect(&st.active_effect) {
+            if !prev.is_empty() && !is_transient_effect(&prev) && !is_dedicated_music_effect(&prev) && has_effect(&prev) {
                 return self.start(&prev, &prev_args);
             }
             return self.start("weather_metrics", &[]);
@@ -250,10 +250,28 @@ impl EffectEngine {
     pub fn start(self: &Arc<Self>, name: &str, args: &[String]) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.is_notifying = false;
-        self.start_locked(&mut inner, name, args)
+        self.start_locked(&mut inner, name, args, true)
     }
 
-    fn start_locked(&self, inner: &mut EngineInner, name: &str, args: &[String]) -> anyhow::Result<()> {
+    pub fn start_auto_music(self: &Arc<Self>, name: &str) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.is_notifying = false;
+        self.start_locked(&mut inner, name, &[], false)
+    }
+
+    pub fn previous_non_music_effect(&self) -> String {
+        let inner = self.inner.lock().unwrap();
+        if !inner.previous_effect.is_empty()
+            && !is_transient_effect(&inner.previous_effect)
+            && !is_dedicated_music_effect(&inner.previous_effect)
+        {
+            inner.previous_effect.clone()
+        } else {
+            "weather_metrics".to_string()
+        }
+    }
+
+    fn start_locked(&self, inner: &mut EngineInner, name: &str, args: &[String], persist_active: bool) -> anyhow::Result<()> {
         if !has_effect(name) {
             anyhow::bail!("unknown effect: {name}");
         }
@@ -266,11 +284,13 @@ impl EffectEngine {
         inner.cancel_tx = Some(cancel_tx);
         inner.current_effect = name.to_string();
         inner.current_args = args.to_vec();
-        if !is_transient_effect(name) {
+        if !is_transient_effect(name) && !is_dedicated_music_effect(name) {
             inner.previous_effect = name.to_string();
             inner.previous_args = args.to_vec();
         }
-        self.save_state_locked(inner);
+        if persist_active {
+            self.save_state_locked(inner);
+        }
 
         let aud = current_engine_audio_merged(arco_media::current_audio_state_for_effects);
         self.fleet.set_live_audio(arco_core::LiveAudioSnapshot {
@@ -347,7 +367,7 @@ impl EffectEngine {
         } else {
             (inner.previous_effect.clone(), inner.previous_args.clone())
         };
-        self.start_locked(&mut inner, &target, &args)?;
+        self.start_locked(&mut inner, &target, &args, true)?;
         Ok((target, args))
     }
 
@@ -360,7 +380,7 @@ impl EffectEngine {
             } else {
                 (inner.previous_effect.clone(), inner.previous_args.clone())
             };
-            self.start_locked(&mut inner, &target, &args)?;
+            self.start_locked(&mut inner, &target, &args, true)?;
             Ok((false, target))
         } else {
             self.stop_locked(&mut inner);
@@ -477,7 +497,7 @@ impl EffectEngine {
                 let saved = inner.saved_effect.clone();
                 let saved_args = inner.saved_args.clone();
                 if !is_transient_effect(&saved) && has_effect(&saved) {
-                    let _ = engine.start_locked(&mut inner, &saved, &saved_args);
+                    let _ = engine.start_locked(&mut inner, &saved, &saved_args, true);
                 } else {
                     engine.stop_locked(&mut inner);
                 }
@@ -502,7 +522,15 @@ impl EffectCoordinator for EffectEngine {
     fn start_effect(&self, effect: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.is_notifying = false;
-        let _ = self.start_locked(&mut inner, effect, &[]);
+        let _ = self.start_locked(&mut inner, effect, &[], true);
+    }
+    fn start_auto_music_effect(&self, effect: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.is_notifying = false;
+        let _ = self.start_locked(&mut inner, effect, &[], false);
+    }
+    fn previous_non_music_effect(&self) -> String {
+        EffectEngine::previous_non_music_effect(self)
     }
     fn on_track_changed(&self, _track: TrackMetadata) {}
 }
@@ -514,7 +542,7 @@ impl GameEffectCoordinator for EffectEngine {
     fn start_effect(&self, effect: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.is_notifying = false;
-        let _ = self.start_locked(&mut inner, effect, &[]);
+        let _ = self.start_locked(&mut inner, effect, &[], true);
     }
     fn on_game_status_changed(&self, _status: ActiveGameStatus) {}
 }

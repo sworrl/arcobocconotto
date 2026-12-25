@@ -132,6 +132,10 @@ impl Default for KeyboardBrightnessConfig {
     }
 }
 
+fn default_pause_deadband_sec() -> f64 {
+    4.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub capture_source: String,
@@ -141,6 +145,8 @@ pub struct AudioConfig {
     pub auto_music_mode: bool,
     #[serde(default = "default_true")]
     pub auto_gain: bool,
+    #[serde(default = "default_pause_deadband_sec")]
+    pub pause_deadband_sec: f64,
     pub trigger_mode: String,
     pub selected_theme: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +170,7 @@ impl Default for AudioConfig {
             room_noise_gate: 0.012,
             auto_music_mode: true,
             auto_gain: true,
+            pause_deadband_sec: 4.0,
             trigger_mode: "play".to_string(),
             selected_theme: "music_spectrum".to_string(),
             preferred_device_name: None,
@@ -195,6 +202,10 @@ impl AudioConfig {
             self.room_noise_gate = 0.012;
         }
         self.room_noise_gate = self.room_noise_gate.clamp(0.0, 0.20);
+        if !self.pause_deadband_sec.is_finite() || self.pause_deadband_sec < 0.0 {
+            self.pause_deadband_sec = 4.0;
+        }
+        self.pause_deadband_sec = self.pause_deadband_sec.clamp(0.0, 60.0);
         if self.trigger_mode != "open" && self.trigger_mode != "play" {
             self.trigger_mode = "play".to_string();
         }

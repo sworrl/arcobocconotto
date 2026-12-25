@@ -113,6 +113,15 @@ impl EffectCoordinator for DaemonCoordinator {
         self.ws_hub.broadcast_status(&self.engine.status());
     }
 
+    fn start_auto_music_effect(&self, effect: &str) {
+        let _ = self.engine.start_auto_music(effect);
+        self.ws_hub.broadcast_status(&self.engine.status());
+    }
+
+    fn previous_non_music_effect(&self) -> String {
+        self.engine.previous_non_music_effect()
+    }
+
     fn on_track_changed(&self, track: TrackMetadata) {
         self.ws_hub.broadcast_track_changed(&track);
     }

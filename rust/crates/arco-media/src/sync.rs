@@ -13,7 +13,7 @@ use arco_audio::{
     list_audio_endpoints, save_audio_config, update_track_clock_snapshot, AudioEndpointInfo,
     AudioTelemetry, TrackClockSnapshot,
 };
-use arco_core::{is_dedicated_music_effect, AudioConfig, TrackMetadata};
+use arco_core::{is_dedicated_music_effect, is_transient_effect, AudioConfig, TrackMetadata};
 
 #[cfg(not(windows))]
 use crate::media_linux::spawn_linux_mpris_watcher;
@@ -91,6 +91,7 @@ pub struct MusicConfigPatch {
     pub room_noise_gate: Option<f64>,
     pub auto_music_mode: Option<bool>,
     pub auto_gain: Option<bool>,
+    pub pause_deadband_sec: Option<f64>,
     pub trigger_mode: Option<String>,
     pub selected_theme: Option<String>,
     pub preferred_device_name: Option<String>,
@@ -127,7 +128,166 @@ static ENRICH_CACHE: LazyLock<Mutex<HashMap<String, EnrichResult>>> = LazyLock::
 static ENRICH_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static SPOTIFY_TOKEN: LazyLock<Mutex<(String, Option<Instant>)>> = LazyLock::new(|| Mutex::new((String::new(), None)));
 
-static AUTO_MUSIC: LazyLock<Mutex<(bool, String)>> = LazyLock::new(|| Mutex::new((false, String::new())));
+#[derive(Debug, Default)]
+struct AutoMusicState {
+    active: bool,
+    return_effect: String,
+    idle_since: Option<Instant>,
+    suppressed_until_idle: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoMusicAction {
+    StartAutoMusic(String),
+    RestoreTheme(String),
+}
+
+static AUTO_MUSIC: LazyLock<Mutex<AutoMusicState>> = LazyLock::new(|| Mutex::new(AutoMusicState::default()));
+
+fn pick_restore_effect(saved: &str, fallback: &str) -> String {
+    if !saved.is_empty() && !is_transient_effect(saved) && !is_dedicated_music_effect(saved) {
+        saved.to_string()
+    } else if !fallback.is_empty() && !is_transient_effect(fallback) && !is_dedicated_music_effect(fallback) {
+        fallback.to_string()
+    } else {
+        "weather_metrics".to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_auto_music(
+    now: Instant,
+    is_open: bool,
+    is_playing: bool,
+    audio_active: bool,
+    style_hint: &str,
+    cfg: &AudioConfig,
+    cur_eff: &str,
+    restore_fallback: &str,
+    state: &mut AutoMusicState,
+) -> Option<AutoMusicAction> {
+    if cur_eff == "off" {
+        state.idle_since = None;
+        return None;
+    }
+    if cur_eff.starts_with("notify_") {
+        return None;
+    }
+    if !cfg.auto_music_mode {
+        state.suppressed_until_idle = false;
+        state.idle_since = None;
+        if state.active {
+            state.active = false;
+            let ret = pick_restore_effect(&state.return_effect, restore_fallback);
+            state.return_effect.clear();
+            if is_dedicated_music_effect(cur_eff) {
+                return Some(AutoMusicAction::RestoreTheme(ret));
+            }
+        }
+        return None;
+    }
+
+    let should_music = if cfg.trigger_mode == "open" {
+        is_open || is_playing
+    } else {
+        is_playing
+    };
+
+    if should_music {
+        state.idle_since = None;
+        if state.suppressed_until_idle {
+            if is_dedicated_music_effect(cur_eff) {
+                state.suppressed_until_idle = false;
+                state.active = true;
+            } else if !is_transient_effect(cur_eff) {
+                state.return_effect = cur_eff.to_string();
+            }
+            return None;
+        }
+        if state.active && !is_dedicated_music_effect(cur_eff) {
+            state.active = false;
+            state.suppressed_until_idle = true;
+            if !is_transient_effect(cur_eff) {
+                state.return_effect = cur_eff.to_string();
+            }
+            return None;
+        }
+        if !state.active {
+            if is_dedicated_music_effect(cur_eff) {
+                state.active = true;
+                state.return_effect = pick_restore_effect(&state.return_effect, restore_fallback);
+                return None;
+            }
+            state.return_effect = if is_transient_effect(cur_eff) {
+                pick_restore_effect(&state.return_effect, restore_fallback)
+            } else {
+                cur_eff.to_string()
+            };
+            state.active = true;
+            let mut tgt = cfg.selected_theme.clone();
+            if tgt.is_empty() || tgt == "auto" {
+                tgt = style_hint.to_string();
+            }
+            if !is_dedicated_music_effect(&tgt) {
+                tgt = "music_spectrum".to_string();
+            }
+            return Some(AutoMusicAction::StartAutoMusic(tgt));
+        }
+        None
+    } else {
+        state.suppressed_until_idle = false;
+        if !is_dedicated_music_effect(cur_eff) {
+            state.active = false;
+            state.idle_since = None;
+            return None;
+        }
+        if !state.active {
+            if audio_active {
+                state.idle_since = None;
+                return None;
+            }
+            state.active = true;
+            state.return_effect = pick_restore_effect(&state.return_effect, restore_fallback);
+        }
+        let deadband = Duration::from_secs_f64(cfg.pause_deadband_sec.clamp(0.0, 60.0));
+        let since = *state.idle_since.get_or_insert(now);
+        if now.duration_since(since) >= deadband {
+            state.active = false;
+            state.idle_since = None;
+            let ret = pick_restore_effect(&state.return_effect, restore_fallback);
+            state.return_effect.clear();
+            return Some(AutoMusicAction::RestoreTheme(ret));
+        }
+        None
+    }
+}
+
+fn apply_auto_music_tick(is_open: bool, is_playing: bool, style_hint: &str, coord: &Arc<dyn EffectCoordinator>) {
+    let cfg = get_audio_config();
+    let tel = get_audio_telemetry();
+    let audio_active = tel.signal_detected || tel.raw_peak >= 0.00025;
+    let cur_eff = coord.current_effect();
+    let fallback = coord.previous_non_music_effect();
+    let action = {
+        let mut am = AUTO_MUSIC.lock().unwrap();
+        evaluate_auto_music(
+            Instant::now(),
+            is_open,
+            is_playing,
+            audio_active,
+            style_hint,
+            &cfg,
+            &cur_eff,
+            &fallback,
+            &mut am,
+        )
+    };
+    match action {
+        Some(AutoMusicAction::StartAutoMusic(tgt)) => coord.start_auto_music_effect(&tgt),
+        Some(AutoMusicAction::RestoreTheme(ret)) => coord.start_effect(&ret),
+        None => {}
+    }
+}
 
 pub fn get_media_playback_state() -> MediaPlaybackState {
     MEDIA_STATE.read().unwrap().clone()
@@ -242,6 +402,7 @@ pub fn update_music_config(patch: MusicConfigPatch) -> anyhow::Result<MusicFullS
     if let Some(v) = patch.room_noise_gate { cfg.room_noise_gate = v; }
     if let Some(v) = patch.auto_music_mode { cfg.auto_music_mode = v; }
     if let Some(v) = patch.auto_gain { cfg.auto_gain = v; }
+    if let Some(v) = patch.pause_deadband_sec { cfg.pause_deadband_sec = v; }
     if let Some(v) = patch.trigger_mode { cfg.trigger_mode = v; }
     if let Some(v) = patch.selected_theme { cfg.selected_theme = v; }
     if let Some(v) = patch.preferred_device_name { cfg.preferred_device_name = Some(v); }
@@ -436,6 +597,12 @@ async fn fetch_enrichment(client: &reqwest::Client, title: &str, artist: &str, e
 pub trait EffectCoordinator: Send + Sync + 'static {
     fn current_effect(&self) -> String;
     fn start_effect(&self, effect: &str);
+    fn start_auto_music_effect(&self, effect: &str) {
+        self.start_effect(effect);
+    }
+    fn previous_non_music_effect(&self) -> String {
+        "weather_metrics".to_string()
+    }
     fn on_track_changed(&self, track: TrackMetadata);
 }
 
@@ -594,54 +761,8 @@ fn process_observed_media(
         coord.on_track_changed(tm.clone());
     }
 
-    // Auto-Music trigger mode handling ("play" vs "open")
-    let mut am = AUTO_MUSIC.lock().unwrap();
-    if !cfg.auto_music_mode {
-        if am.0 {
-            am.0 = false;
-            let prev_eff = am.1.clone();
-            am.1.clear();
-            drop(am);
-            if !prev_eff.is_empty() && prev_eff != "off" {
-                coord.start_effect(&prev_eff);
-            }
-        }
-        return;
-    }
-    let should_music = if cfg.trigger_mode == "open" {
-        obs.is_open || obs.is_playing
-    } else {
-        obs.is_playing
-    };
-    let cur_eff = coord.current_effect();
-    if cur_eff == "off" {
-        return;
-    }
-    if should_music {
-        if !am.0 && !is_dedicated_music_effect(&cur_eff) && !cur_eff.starts_with("notify_") {
-            am.1 = cur_eff;
-            am.0 = true;
-            let mut tgt = cfg.selected_theme.clone();
-            if tgt.is_empty() || tgt == "auto" {
-                tgt = tm.style_hint.clone();
-            }
-            if !is_dedicated_music_effect(&tgt) {
-                tgt = "music_spectrum".to_string();
-            }
-            drop(am);
-            coord.start_effect(&tgt);
-        } else if is_dedicated_music_effect(&cur_eff) {
-            am.0 = true;
-        }
-    } else if am.0 {
-        am.0 = false;
-        let prev_eff = am.1.clone();
-        am.1.clear();
-        drop(am);
-        if is_dedicated_music_effect(&cur_eff) && !prev_eff.is_empty() && prev_eff != "off" {
-            coord.start_effect(&prev_eff);
-        }
-    }
+    // Auto-Music trigger mode handling ("play" vs "open") with pause/idle deadband
+    apply_auto_music_tick(obs.is_open, obs.is_playing, &tm.style_hint, coord);
 }
 
 async fn valid_spotify_token(client: &reqwest::Client, cfg: &AudioConfig) -> Option<String> {
@@ -703,6 +824,20 @@ pub fn start_media_sync_watcher(coord: Arc<dyn EffectCoordinator>, rt_handle: to
         });
     }
 
+    // Periodic 500ms deadband evaluation so paused/idle media always restores on time
+    {
+        let stop_db = Arc::clone(&stop);
+        let coord_db = Arc::clone(&coord);
+        let _ = rt_handle.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            while !stop_db.load(Ordering::Relaxed) {
+                tick.tick().await;
+                let ms = get_media_playback_state();
+                apply_auto_music_tick(ms.active, ms.is_playing, &ms.style_hint, &coord_db);
+            }
+        });
+    }
+
     // Spotify Connect OAuth Web API poller (/v1/me/player)
     let stop_api = Arc::clone(&stop);
     let rh_api = rt_handle.clone();
@@ -729,15 +864,44 @@ pub fn start_media_sync_watcher(coord: Arc<dyn EffectCoordinator>, rt_handle: to
                 *SPOTIFY_TOKEN.lock().unwrap() = (String::new(), None);
                 continue;
             }
+            if resp.status() == reqwest::StatusCode::NO_CONTENT {
+                process_observed_media(
+                    ObservedMedia {
+                        app: "Spotify".to_string(),
+                        is_open: false,
+                        is_playing: false,
+                        source: "spotify_api_connect",
+                        ..Default::default()
+                    },
+                    &coord,
+                    &client,
+                    &rh_api,
+                );
+                continue;
+            }
             if resp.status() != reqwest::StatusCode::OK {
                 continue;
             }
             let Ok(v) = resp.json::<serde_json::Value>().await else { continue };
             let title = v.pointer("/item/name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let is_playing = v.get("is_playing").and_then(|x| x.as_bool()).unwrap_or(false);
             if title.is_empty() {
+                if !is_playing {
+                    process_observed_media(
+                        ObservedMedia {
+                            app: "Spotify".to_string(),
+                            is_open: true,
+                            is_playing: false,
+                            source: "spotify_api_connect",
+                            ..Default::default()
+                        },
+                        &coord,
+                        &client,
+                        &rh_api,
+                    );
+                }
                 continue;
             }
-            let is_playing = v.get("is_playing").and_then(|x| x.as_bool()).unwrap_or(false);
             let pos_ms = v.get("progress_ms").and_then(|x| x.as_i64()).unwrap_or(0);
             let dur_ms = v.pointer("/item/duration_ms").and_then(|x| x.as_i64()).unwrap_or(0);
             let artists = v
@@ -832,5 +996,78 @@ mod tests {
         img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
         let pal = extract_palette_from_image_bytes(png_bytes.get_ref()).unwrap();
         assert_eq!(pal.len(), 4);
+    }
+
+    #[test]
+    fn auto_music_waits_for_deadband_then_restores_selected_theme() {
+        let cfg = AudioConfig::default();
+        let mut st = AutoMusicState::default();
+        let t0 = Instant::now();
+
+        let a1 = evaluate_auto_music(t0, true, true, true, "music_spectrum", &cfg, "cyberpunk", "weather_metrics", &mut st);
+        assert_eq!(a1, Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string())));
+
+        // Pause starts deadband timer; stay on music_spectrum before 4.0s
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(1), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_millis(4500), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        // After 4.0s deadband, restore selected theme
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_millis(5100), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st),
+            Some(AutoMusicAction::RestoreTheme("cyberpunk".to_string()))
+        );
+    }
+
+    #[test]
+    fn auto_music_brief_pause_resume_cancels_deadband() {
+        let cfg = AudioConfig::default();
+        let mut st = AutoMusicState::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            evaluate_auto_music(t0, true, true, true, "music_spectrum", &cfg, "aurora", "weather_metrics", &mut st),
+            Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string()))
+        );
+        // Pause for 2s then resume -> cancels deadband
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(1), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(3), true, true, true, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        // New pause starts a fresh 4s deadband
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(4), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_millis(7500), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_millis(8100), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st),
+            Some(AutoMusicAction::RestoreTheme("aurora".to_string()))
+        );
+    }
+
+    #[test]
+    fn auto_music_recovers_idle_stuck_visualizer_and_respects_manual_override() {
+        let cfg = AudioConfig::default();
+        let mut st = AutoMusicState::default();
+        let t0 = Instant::now();
+
+        // Starting stuck on music_spectrum with paused media and silent audio recovers to fallback after deadband
+        assert_eq!(evaluate_auto_music(t0, true, false, false, "music_spectrum", &cfg, "music_spectrum", "synthwave", &mut st), None);
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_millis(4100), true, false, false, "music_spectrum", &cfg, "music_spectrum", "synthwave", &mut st),
+            Some(AutoMusicAction::RestoreTheme("synthwave".to_string()))
+        );
+
+        // Playing triggers visualizer; manual switch to aurora suppresses re-entry until idle
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(5), true, true, true, "music_spectrum", &cfg, "synthwave", "synthwave", &mut st),
+            Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string()))
+        );
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(6), true, true, true, "music_spectrum", &cfg, "aurora", "synthwave", &mut st), None);
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(7), true, true, true, "music_spectrum", &cfg, "aurora", "synthwave", &mut st), None);
+        // Going idle clears suppression
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(8), true, false, false, "music_spectrum", &cfg, "aurora", "synthwave", &mut st), None);
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(9), true, true, true, "music_spectrum", &cfg, "aurora", "synthwave", &mut st),
+            Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string()))
+        );
+
+        // Blackout ("off") is never woken
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(10), true, true, true, "music_spectrum", &cfg, "off", "aurora", &mut st), None);
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(15), true, false, false, "music_spectrum", &cfg, "off", "aurora", &mut st), None);
     }
 }
