@@ -133,7 +133,7 @@ pkg/, main.go, go.mod         Legacy Go implementation (superseded by rust/)
 
 ## Building and testing
 
-Requirements: Rust stable (`rustup`), plus `libgtk-3-dev`, `libayatana-appindicator3-dev`, and `pkg-config` on Linux.
+Requirements: Rust stable (`rustup`), plus `libgtk-3-dev`, `libayatana-appindicator3-dev`, `libxdo-dev`, and `pkg-config` on Linux.
 
 ```sh
 cd rust
