@@ -1,8 +1,10 @@
+pub mod artwork;
 pub mod catalog;
 pub mod emulation;
 pub mod manager;
 pub mod platform;
 
+pub use artwork::*;
 pub use catalog::*;
 pub use emulation::*;
 pub use manager::*;

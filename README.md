@@ -38,7 +38,7 @@ After install, open `http://127.0.0.1:8000/`. On first visit with no accounts co
 - **145 catalog themes** (`rgbctl list`): 117 animated palettes, 10 game tactical HUDs, 7 reactive typing/gamepad modes, and 13 music theme entries.
 - **12 audio-reactive visualizers** (`music_spectrum`, `music_waterfall`, `music_bass_pulse`, `music_neon_equalizer`, `music_vu_meter`, `music_concert_rhythm`, `music_synthwave_audio`, `music_subwoofer_heat`, `music_frequency_rain`, `music_ambient_swell`, `music_strobe_rave`, `album_art_ambient`).
 - **Live weather engine** (9 weather modes): solar/lunar ephemeris, atmospheric optics, stormglass forecast, Kp geomagnetic aurora index, lightning flashes, and semaphore/morse display.
-- **Automatic game, emulator, and desktop app tracking**: scans Steam, Epic, RetroArch playlists, ES-DE XML gamelists, and foreground windows, with per-game tactical palettes and a generative wave fallback.
+- **Automatic game, emulator, and desktop app tracking**: scans local Steam libraries, RetroArch playlists, ES-DE XML gamelists, and foreground windows, with bespoke reactive themes for installed Steam games, input-mode awareness (`pad`, `kbm`, `hybrid`), 12 mechanics profiles, local Steam `librarycache` artwork palette extraction, and optional live screen color sync.
 - **49 HTTP and WebSocket API routes** with Argon2id session login, HMAC-SHA512 request signing with replay protection, and 6-digit PIN mobile pairing.
 - **Windows and Linux support**: WASAPI loopback/mic/line-in and PulseAudio/PipeWire capture, Windows Media SMTC and Linux MPRIS (`playerctl`) track metadata, Windows Run key / Task Scheduler and Linux systemd user units / `.desktop` autostart.
 
@@ -52,6 +52,16 @@ After install, open `http://127.0.0.1:8000/`. On first visit with no accounts co
 - Turn it off anytime in the WebUI (`Auto-Gain: ON/OFF`, which also displays live applied dB) or via CLI (`rgbctl music auto_gain off`). When off, it falls back to the manual `global_ref_db` + fixed span mapping.
 - **Palette sources** (in `rust/crates/arco-effects/src/music.rs` and `rust/crates/arco-media/src/sync.rs`): extracts 4 dominant colors from live album art and crossfades over `1.2s`, falls back to genre/artist palettes when metadata has no cover art, and falls back to the active music theme default palette for generic loopback audio.
 - Supports `auto`, `loopback`, `room_mic`, `line_in`, and `spotify_connect` (BPM-clock synthesis when audio is playing remotely).
+
+## Per-game reactive themes and live screen color sync
+
+Steam games route through the reactive `game_generative` engine (`rust/crates/arco-hid/src/game_theme.rs`, `rust/crates/arco-games/src/artwork.rs`, `rust/crates/arco-hid/src/screen_sampler.rs`, and `rust/crates/arco-effects/src/reactive.rs`):
+
+- **Input-mode awareness**: each profile declares `pad`, `kbm`, or `hybrid`. Pad-primary titles (for example `STAR WARS: Galactic Racer`, `Forza Horizon 5`, `Rocket League`, `ELDEN RING`, `Hades`, `Hollow Knight`, `skate.`) keep WASD highlights off and turn the full 20x6 matrix into a reactive canvas with controller wave overlays. KBM-primary titles light movement, weapon, or hotbar keys and trigger mouse-click bursts. Hybrid profiles shift based on recent input.
+- **12 mechanics profiles**: `podracer` (dual engine rails, lateral steering slipstream, airbrake crimson wash), `sim_racer` (RPM shift-light tach row), `arena_racer`, `fps_tactical`, `fps_arena`, `mecha`, `souls_action`, `open_world_hybrid`, `space_flight` (artificial horizon tilt), `builder_tactical`, `trick_arcade`, and `chill_audio_table`.
+- **Steam artwork extraction**: reads local `<Steam>/appcache/librarycache/<appid>/` files (including nested hash subdirectories), skips neutral gray logo pixels, caches palettes per app ID outside config write locks, and fills `artwork_palette` for Steam entries (and full palettes for unknown games).
+- **Live screen color sync (Windows)**: captures a `24x12` top-down DIBSection via Win32 GDI `COLORONCOLOR` `StretchBlt` at ~8 Hz only while a game effect is active, applies EMA smoothing, extracts 4 saturated level colors, and fades cleanly back to the bespoke and Steam artwork palette on dark/black frames. Toggle in the WebUI (`Screen Colors: ON/OFF`) or via `rgbctl games screen on|off|blend <0..100>`.
+- **Local drives only**: `available_drives()` skips `DRIVE_REMOTE` network shares so unavailable mapped SMB drives never stall `games scan`.
 
 ## Hardware support
 
@@ -85,6 +95,7 @@ rgbctl music source loopback         # auto | loopback | room_mic | line_in | sp
 rgbctl music sensitivity 1.25
 rgbctl music beat 1.35
 rgbctl games scan
+rgbctl games screen on               # or off, or blend 0..100
 rgbctl brightness vibrant
 rgbctl exhaust temp_gpu
 rgbctl controller overlay

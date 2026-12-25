@@ -172,7 +172,7 @@ Usage:
   rgbctl notify [color] [--style S] [--zones Z] [--duration MS]
   rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme]
   rgbctl weather [status|alert|clear]
-  rgbctl games [list|scan|preview|roms]
+  rgbctl games [list|scan|preview|roms|screen]
   rgbctl areas                           Show keyboard, exhaust, and 8BitDo controller status
   rgbctl brightness [preset|min-max]     Configure keyboard brightness and sleep dimming
   rgbctl exhaust [mode|brightness|speed] Configure rear exhaust strips (048d:8911)
@@ -369,6 +369,27 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                     let q = args.get(2).cloned().unwrap_or_default();
                     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
                     let (_, body) = call_api(&cfg, "GET", &format!("/api/roms?limit=80&q={enc}"), None).await?;
+                    print_pretty_json(&body);
+                }
+                "screen" | "screen_color" => {
+                    let mode = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+                    let mut m = serde_json::Map::new();
+                    match mode.as_str() {
+                        "on" | "true" | "1" | "enable" => { m.insert("screen_color_sync".into(), json!(true)); }
+                        "off" | "false" | "0" | "disable" => { m.insert("screen_color_sync".into(), json!(false)); }
+                        "blend" => {
+                            let val = args.get(3).ok_or_else(|| anyhow!("usage: rgbctl games screen blend <0..100>"))?;
+                            let n = val.trim_end_matches('%').parse::<f64>()?;
+                            let b = if n > 1.0 { n / 100.0 } else { n };
+                            m.insert("screen_color_blend".into(), json!(b.clamp(0.0, 1.0)));
+                        }
+                        _ => {
+                            let (_, body) = call_api(&cfg, "GET", "/api/games", None).await?;
+                            print_pretty_json(&body);
+                            return Ok(());
+                        }
+                    }
+                    let (_, body) = call_api(&cfg, "POST", "/api/games/settings", Some(serde_json::to_vec(&Value::Object(m))?)).await?;
                     print_pretty_json(&body);
                 }
                 _ => {

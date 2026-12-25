@@ -921,6 +921,7 @@
       </div>
       <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
         <button id="gameAutoBtn" class="btn-tray" onclick="toggleGameAuto()">Auto-Games: ON</button>
+        <button id="screenSyncBtn" class="btn-tray" onclick="toggleScreenColorSync()">Screen Colors: ON</button>
         <button id="appStyleBtn" class="btn-tray" onclick="cycleAppSwitchStyle()">Auto-Apps: Waves</button>
         <button class="btn-tray" onclick="scanGameLibraries()">Rescan All</button>
       </div>
@@ -986,6 +987,7 @@ let allThemesData = [];
 let activeCategory = 'All';
 let searchQuery = '';
 let gameAutoEnabled = true;
+let screenColorSyncEnabled = true;
 let appSwitchStyle = 'waves';
 let gameProfilesData = [];
 let ctxStatsData = {};
@@ -1164,6 +1166,18 @@ async function toggleGameAuto() {
   } catch (_) {}
 }
 
+async function toggleScreenColorSync() {
+  try {
+    screenColorSyncEnabled = !screenColorSyncEnabled;
+    await apiJSON('/api/games/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ screen_color_sync: screenColorSyncEnabled })
+    });
+    await loadGames();
+  } catch (_) {}
+}
+
 async function cycleAppSwitchStyle() {
   try {
     const order = ['waves', 'full', 'off'];
@@ -1248,19 +1262,21 @@ function renderProfileCard(container, item, isROM = false) {
   const plat = isROM ? (item.system || 'rom') : (item.platform || item.source || 'PC');
   const instPill = (item.installed || isROM) ? '<span class="kind-pill inst">Installed</span>' : '';
   const romCountBadge = (!isROM && item.rom_count > 0) ? `<span class="game-platform">${esc(item.rom_count)} ROMs</span>` : '';
+  const inputPill = gt.input_mode ? `<span class="game-platform">${esc(gt.input_mode.toUpperCase())}</span>` : '';
 
   row.innerHTML = `
     <div class="game-row-top">
       <div class="game-title" title="${esc(item.id || '')} | ${esc(item.category || '')}">${esc(item.name)}</div>
       <div style="display:flex; gap:0.25rem; align-items:center;">
         ${instPill}
+        ${inputPill}
         <span class="kind-pill ${esc(kind)}">${esc(kindLabel)}</span>
         ${romCountBadge}
         <span class="game-platform">${esc(plat)}</span>
       </div>
     </div>
     <div class="game-arch">
-      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(gt.key_profile || '')} / ${esc(gt.motion_hint || '')}">${esc(gt.archetype || 'Bespoke Kinetic Wave')}</span>
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(gt.mechanics_profile || '')} / ${esc(gt.palette_source || '')}">${esc(gt.archetype || 'Bespoke Kinetic Wave')}</span>
       <div class="effect-swatches" style="margin-top:0;">${swatches}</div>
     </div>
   `;
@@ -1387,6 +1403,7 @@ async function loadGames() {
   try {
     const data = await apiJSON('/api/games');
     gameAutoEnabled = !!data.auto_game_mode;
+    screenColorSyncEnabled = data.screen_color_sync !== false;
     appSwitchStyle = data.app_switch_style || 'waves';
     gameProfilesData = data.profiles || [];
     ctxStatsData = data.stats || {};
@@ -1394,6 +1411,12 @@ async function loadGames() {
     const autoBtn = document.getElementById('gameAutoBtn');
     if (autoBtn) {
       autoBtn.textContent = `Auto-Games: ${gameAutoEnabled ? 'ON' : 'OFF'}`;
+    }
+    const screenBtn = document.getElementById('screenSyncBtn');
+    if (screenBtn) {
+      const ss = data.screen_sampler || {};
+      const liveTag = (screenColorSyncEnabled && ss.active && ss.valid) ? ' (Live)' : '';
+      screenBtn.textContent = `Screen Colors: ${screenColorSyncEnabled ? 'ON' : 'OFF'}${liveTag}`;
     }
     const styleBtn = document.getElementById('appStyleBtn');
     if (styleBtn) {
@@ -1424,7 +1447,8 @@ async function loadGames() {
       if (act.running) {
         badge.className = 'game-badge playing';
         const emuTag = act.emulator_name ? ` [${act.emulator_name}]` : '';
-        badge.textContent = `Game: ${act.game_name} (${act.platform})${emuTag} -> ${th.archetype || act.active_effect}`;
+        const modeTag = th.input_mode ? ` [${th.input_mode.toUpperCase()}${th.mechanics_profile ? '/' + th.mechanics_profile : ''}]` : '';
+        badge.textContent = `Game: ${act.game_name} (${act.platform})${emuTag}${modeTag} -> ${th.archetype || act.active_effect}`;
       } else if (act.app_running) {
         badge.className = 'game-badge playing';
         badge.textContent = `App Focus: ${act.app_name} [${act.app_category || 'App'}] -> ${th.archetype || act.app_effect}`;

@@ -36,7 +36,8 @@ mod imp {
                 let root = format!("{}:\\", (b'A' + i as u8) as char);
                 let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
                 let dt = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
-                if matches!(dt, 2 | 3 | 4) {
+                // Exclude DRIVE_REMOTE (4): disconnected SMB shares stall is_dir() for 15-20s each.
+                if matches!(dt, 2 | 3) {
                     drives.push(PathBuf::from(root));
                 }
             }

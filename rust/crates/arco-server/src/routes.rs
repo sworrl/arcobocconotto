@@ -663,7 +663,7 @@ async fn handle_pair_verify(
             "device_name": dev.name,
             "api_key_id": dev.key_id,
             "auth_token": token,
-            "server_version": "3.0.0",
+            "server_version": "3.1.0",
             "ws_endpoint": "/ws",
         }))
         .into_response(),
@@ -820,6 +820,9 @@ async fn handle_games_get(State(st): State<Arc<AppState>>, Query(q): Query<Games
         "app_switch_style": cfg.app_switch_style,
         "auto_restore": cfg.auto_restore,
         "notify_on_switch": cfg.notify_on_switch,
+        "screen_color_sync": cfg.screen_color_sync,
+        "screen_color_blend": cfg.screen_color_blend,
+        "screen_sampler": arco_hid::get_screen_color_status(),
         "active": gm.get_active_status(),
         "stats": gm.get_stats(),
         "profiles": filtered,
@@ -902,13 +905,23 @@ struct GamesSettingsReq {
     app_switch_style: Option<String>,
     auto_restore: Option<bool>,
     notify_on_switch: Option<bool>,
+    screen_color_sync: Option<bool>,
+    screen_color_blend: Option<f64>,
 }
 
 async fn handle_games_settings(State(st): State<Arc<AppState>>, Json(req): Json<GamesSettingsReq>) -> Response {
     let Some(gm) = &st.games else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"game profile manager disabled"}))).into_response();
     };
-    gm.update_settings(req.auto_game_mode, req.auto_app_mode, req.app_switch_style.as_deref(), req.auto_restore, req.notify_on_switch);
+    gm.update_settings(
+        req.auto_game_mode,
+        req.auto_app_mode,
+        req.app_switch_style.as_deref(),
+        req.auto_restore,
+        req.notify_on_switch,
+        req.screen_color_sync,
+        req.screen_color_blend,
+    );
     let cfg = gm.get_config();
     Json(json!({
         "ok": true,
@@ -917,6 +930,9 @@ async fn handle_games_settings(State(st): State<Arc<AppState>>, Json(req): Json<
         "app_switch_style": cfg.app_switch_style,
         "auto_restore": cfg.auto_restore,
         "notify_on_switch": cfg.notify_on_switch,
+        "screen_color_sync": cfg.screen_color_sync,
+        "screen_color_blend": cfg.screen_color_blend,
+        "screen_sampler": arco_hid::get_screen_color_status(),
     }))
     .into_response()
 }
@@ -925,7 +941,10 @@ async fn handle_games_scan(State(st): State<Arc<AppState>>) -> Response {
     let Some(gm) = &st.games else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"game profile manager disabled"}))).into_response();
     };
-    let added = gm.scan_installed_games();
+    let gm_scan = Arc::clone(gm);
+    let added = tokio::task::spawn_blocking(move || gm_scan.scan_installed_games())
+        .await
+        .unwrap_or(0);
     Json(json!({
         "ok": true,
         "newly_added": added,

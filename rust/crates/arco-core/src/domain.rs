@@ -103,6 +103,14 @@ pub struct GameGenerativeTheme {
     pub wave_turbulence: f64,
     pub wave_speed_scale: f64,
     #[serde(default)]
+    pub input_mode: String,
+    #[serde(default)]
+    pub mechanics_profile: String,
+    #[serde(default)]
+    pub palette_source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artwork_palette: Vec<String>,
+    #[serde(default)]
     pub event_map: HashMap<String, GameEventSignature>,
 }
 

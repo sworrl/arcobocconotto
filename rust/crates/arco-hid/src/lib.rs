@@ -9,6 +9,7 @@ pub mod ite;
 mod live_state;
 pub mod openrgb;
 pub mod razer;
+pub mod screen_sampler;
 pub mod thermal;
 
 pub use bridge::*;
@@ -20,4 +21,5 @@ pub use game_theme::*;
 pub use ite::*;
 pub use openrgb::*;
 pub use razer::*;
+pub use screen_sampler::*;
 pub use thermal::*;

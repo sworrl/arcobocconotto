@@ -1,16 +1,20 @@
+use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
-use arco_core::{Color, GameGenerativeTheme};
+use arco_core::{Color, ControllerInputState, GameGenerativeTheme};
 use arco_hid::{
-    ensure_controller_tracker_started, get_active_game_theme, get_controller_status,
-    get_exhaust_status, continuous_thermal_rgb, Fleet, KEYBOARD_ZONE,
+    apply_controller_overlay_to_zone, continuous_thermal_rgb, ensure_controller_tracker_started,
+    get_active_game_theme, get_controller_status, get_exhaust_status, get_screen_color_snapshot,
+    mark_screen_sampler_active, update_controller_rig_palette, Fleet, ScreenColorSnapshot,
+    KEYBOARD_ZONE,
 };
 
+use crate::engine::current_engine_audio_merged;
 use crate::key_tracker::{ensure_key_tracker_started, snapshot_reactive_keys, ReactiveSnapshot};
-use crate::themes::{blend_palette, ThemeDef, MotionType};
+use crate::themes::{blend_palette, MotionType, ThemeDef};
 
 pub static REACTIVE_THEMES: &[ThemeDef] = &[
     ThemeDef { id: "type_follow", name: "Type Follow (Comet Trail)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Gliding cursor halo and white-to-cyan-to-magenta comet trails on every keypress", palette_hex: &["00F0FF", "FF007F", "FFFFFF", "112244"], motion: MotionType::Wave, speed: 1.0 },
@@ -291,177 +295,528 @@ async fn run_key_synth_wave(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     }).await;
 }
 
-async fn run_controller_hud(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
+pub fn compute_pad_weight(
+    input_mode: &str,
+    inp: &ControllerInputState,
+    snap: &ReactiveSnapshot,
+) -> f64 {
+    let kbm_age = [
+        snap.last_key_time.map(|ts| snap.now.duration_since(ts).as_secs_f64()),
+        snap.last_mouse_click.map(|(ts, _)| snap.now.duration_since(ts).as_secs_f64()),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(999.0f64, f64::min);
+
+    let live_analog = inp.left_stick_x.hypot(inp.left_stick_y) > 0.08
+        || inp.right_stick_x.hypot(inp.right_stick_y) > 0.08
+        || inp.left_trigger > 0.08
+        || inp.right_trigger > 0.08
+        || inp.buttons_mask != 0;
+    let pad_age = if live_analog {
+        0.0
+    } else if let Some(last) = inp.last_input_at {
+        (Utc::now() - last).num_milliseconds().max(0) as f64 / 1000.0
+    } else {
+        999.0
+    };
+
+    match input_mode {
+        "pad" => {
+            if kbm_age < 2.5 && pad_age > 1.0 {
+                0.60
+            } else {
+                0.95
+            }
+        }
+        "kbm" => {
+            if pad_age < 4.0 && pad_age < kbm_age {
+                0.70
+            } else {
+                0.05
+            }
+        }
+        _ => {
+            // "hybrid"
+            if pad_age < 8.0 && pad_age <= kbm_age {
+                1.0
+            } else if kbm_age < 8.0 && kbm_age < pad_age {
+                0.0
+            } else {
+                0.5
+            }
+        }
+    }
+}
+
+pub fn render_game_mechanics_frame(
+    theme: &GameGenerativeTheme,
+    inp: &ControllerInputState,
+    snap: &ReactiveSnapshot,
+    screen: &ScreenColorSnapshot,
+    wave_h: &[[f64; 21]; 6],
+    wave_hue: &[[f64; 21]; 6],
+    audio_level: f64,
+    t: f64,
+) -> (Vec<Color>, Color, Color) {
+    let sb = if screen.enabled && screen.valid {
+        (screen.blend * screen.validity).clamp(0.0, 0.88)
+    } else {
+        0.0
+    };
+    let pal: [Color; 4] = std::array::from_fn(|i| {
+        let base = theme.ambient_palette[i];
+        if sb > 0.01 {
+            base.blend(screen.palette[i], sb * 0.75)
+        } else {
+            base
+        }
+    });
+    let spd = if theme.wave_speed_scale > 0.0 {
+        theme.wave_speed_scale
+    } else {
+        1.0
+    };
+    let mech = if theme.mechanics_profile.is_empty() {
+        "open_world_hybrid"
+    } else {
+        theme.mechanics_profile.as_str()
+    };
+    let pad_w = compute_pad_weight(&theme.input_mode, inp, snap);
+    let kbm_w = (1.0 - pad_w).clamp(0.0, 1.0);
+
+    let lt = inp.left_trigger.clamp(0.0, 1.0);
+    let rt = inp.right_trigger.clamp(0.0, 1.0);
+    let lx = inp.left_stick_x.clamp(-1.0, 1.0);
+    let ly = inp.left_stick_y.clamp(-1.0, 1.0);
+    let rx = inp.right_stick_x.clamp(-1.0, 1.0);
+    let ry = inp.right_stick_y.clamp(-1.0, 1.0);
+    let l_mag = lx.hypot(ly).min(1.0);
+    let r_mag = rx.hypot(ry).min(1.0);
+    let w_held = snap.last_press[2][3].map(|ts| snap.now.duration_since(ts).as_secs_f64() < 0.22).unwrap_or(false);
+    let s_held = snap.last_press[3][3].map(|ts| snap.now.duration_since(ts).as_secs_f64() < 0.22).unwrap_or(false);
+    let eff_throttle = rt.max(if w_held { 0.75 } else { 0.0 });
+    let eff_brake = lt.max(if s_held { 0.70 } else { 0.0 });
+
+    let lmb_age = snap
+        .last_mouse_click
+        .map(|(ts, _)| snap.now.duration_since(ts).as_secs_f64())
+        .unwrap_or(99.0);
+    let mouse_burst = if (0.0..0.24).contains(&lmb_age) {
+        (1.0 - lmb_age / 0.24).powf(1.5)
+    } else {
+        0.0
+    };
+
+    let mut kbd = vec![Color::BLACK; 126];
+    let audio_glow = (audio_level * 0.45).clamp(0.0, 0.45);
+
+    for row in 0..6usize {
+        let rf = row as f64;
+        for col in 0..21usize {
+            let cf = col as f64;
+            let (ocean, pal_pos) = match theme.motion_hint.as_str() {
+                "tactical_scan" => {
+                    let beam = ((cf - (t * 4.2 * spd) % 21.0) * 0.45).cos();
+                    let o = 0.65 * beam + 0.35 * (rf * 0.75 - t * 1.1 * spd).sin();
+                    (o, t * 0.34 * spd + cf * 0.11 + o * 0.45)
+                }
+                "neon_stream" => {
+                    let flow = t * (2.0 + eff_throttle * 3.8) * spd;
+                    let tilt = lx * (rf - 2.5) * 0.55;
+                    let o = ((cf * 0.30 - flow + tilt).sin() + (cf * 0.14 - flow * 0.65 - rf * 0.35).cos()) * 0.5;
+                    (o, t * 0.42 * spd + cf * 0.12 + rf * 0.10 + o * 0.55)
+                }
+                "ember_hearth" => {
+                    let o = ((cf * 0.28 + t * 1.1 * spd + rf * 0.55).sin() + (cf * 0.36 - t * 0.9 * spd + rf * 0.42).cos()) * 0.5;
+                    (o, t * 0.24 * spd + (5.0 - rf) * 0.16 + o * 0.60)
+                }
+                "aurora_curtain" => {
+                    let o = ((cf * 0.18 + t * 0.95 * spd + (rf * 0.5 + t * 0.5).sin()).sin() + (cf * 0.24 - t * 0.75 * spd + rf * 0.30).cos()) * 0.5;
+                    (o, t * 0.26 * spd + cf * 0.08 + o * 0.70)
+                }
+                "phosphor_rain" => {
+                    let drop = (rf * 0.95 - t * 2.4 * spd + (cf * 1.7).sin() * 2.2).sin();
+                    (drop * 0.85, t * 0.28 * spd + cf * 0.07 + rf * 0.12 + drop * 0.45)
+                }
+                _ => {
+                    let o = ((cf * 0.24 - t * 1.25 * spd + rf * 0.42).sin() + (cf * 0.17 + t * 0.90 * spd - rf * 0.52).cos()) * 0.5;
+                    (o, t * 0.30 * spd + cf * 0.09 + rf * 0.14 + o * 0.65)
+                }
+            };
+
+            let base_gain = 0.28 + 0.18 * (0.5 + 0.5 * ocean);
+            let mut out = blend_palette(&pal, pal_pos).scale(base_gain);
+
+            // Live direct screen ambient color sync (smooth crossfade toward real level biome)
+            if sb > 0.01 {
+                let sc = screen.grid[row][col];
+                out = out.blend(sc, sb * 0.82);
+            }
+
+            // Mechanics-specific telemetry & reactive layer
+            match mech {
+                "podracer" => {
+                    // Dual pod-engine afterburner rails on left/right outer columns
+                    let edge_dist = (cf.min(20.0 - cf)).max(0.0);
+                    let slip = (t * (4.5 + eff_throttle * 9.0) * spd - (cf - 10.0 - lx * 4.5).abs() * 0.55).cos() * 0.5 + 0.5;
+                    if edge_dist <= 3.0 {
+                        let rail = (1.0 - edge_dist / 3.2).powf(1.25);
+                        let burner = pal[1].blend(pal[0], (eff_throttle * 0.85).clamp(0.0, 1.0));
+                        let power = rail * (0.28 + eff_throttle * 0.72 * (0.65 + 0.35 * slip));
+                        out = out.blend(burner, power.clamp(0.0, 0.95));
+                    }
+                    // Lateral steering slipstream sweep
+                    if lx.abs() > 0.08 {
+                        let side = if lx > 0.0 { cf / 20.0 } else { (20.0 - cf) / 20.0 };
+                        out = out.blend(pal[1], (side * lx.abs() * 0.62).clamp(0.0, 0.68));
+                    }
+                    // Airbrake / drift crimson wash inward from edges
+                    if eff_brake > 0.06 {
+                        let brake_w = (1.0 - (cf - 10.0).abs() / 12.0).max(0.15) * eff_brake;
+                        out = out.blend(pal[2], (brake_w * 0.82).clamp(0.0, 0.90));
+                    }
+                    // Top/bottom cockpit speed trim
+                    if row == 0 || row == 5 {
+                        out = add_color(out, pal[0].scale(eff_throttle * 0.24 * slip + audio_glow * 0.15));
+                    }
+                }
+                "sim_racer" => {
+                    // Row 0 progressive RPM shift-light tach
+                    if row == 0 && (1..=19).contains(&col) {
+                        let u = (col - 1) as f64 / 18.0;
+                        let rpm = eff_throttle.max(0.12);
+                        if u <= rpm {
+                            let tach = if u < 0.55 {
+                                Color::new(20, 240, 100)
+                            } else if u < 0.82 {
+                                Color::new(255, 195, 20)
+                            } else {
+                                Color::new(255, 30, 35)
+                            };
+                            let strobe = if rpm > 0.90 && (t * 16.0).sin() > 0.0 { 1.0 } else { 0.82 };
+                            out = out.blend(tach, strobe);
+                        }
+                    }
+                    if row == 5 && eff_brake > 0.08 {
+                        out = out.blend(Color::new(255, 22, 22), eff_brake * 0.88);
+                    }
+                    if lx.abs() > 0.08 {
+                        let side = if lx > 0.0 { cf / 20.0 } else { (20.0 - cf) / 20.0 };
+                        out = out.blend(pal[0], side * lx.abs() * 0.45);
+                    }
+                }
+                "arena_racer" => {
+                    let diag = ((cf * 0.35 + rf * 0.7 - t * (5.0 + eff_throttle * 7.0)).sin() * 0.5 + 0.5).powf(2.0);
+                    let team = if col < 10 { pal[0] } else { pal[1] };
+                    out = out.blend(team, 0.25 + eff_throttle * 0.45 * diag);
+                    if eff_brake > 0.1 {
+                        out = out.blend(pal[2], eff_brake * 0.55);
+                    }
+                }
+                "fps_tactical" | "fps_arena" => {
+                    if mouse_burst > 0.01 && col >= 12 {
+                        let falloff = ((col as f64 - 12.0) / 8.0).clamp(0.0, 1.0);
+                        out = add_color(out, Color::WHITE.blend(pal[0], 0.45).scale(mouse_burst * (0.4 + 0.6 * falloff)));
+                    }
+                }
+                "mecha" => {
+                    if col < 10 && eff_brake > 0.08 {
+                        out = out.blend(pal[1], eff_brake * 0.75);
+                    }
+                    if col >= 10 && eff_throttle > 0.08 {
+                        out = out.blend(pal[0], eff_throttle * 0.80);
+                    }
+                    if (col as f64 - 10.0).abs() < 3.0 {
+                        let core = eff_throttle.max(eff_brake);
+                        out = add_color(out, pal[0].scale(core * 0.45));
+                    }
+                }
+                "souls_action" => {
+                    let ember = ((cf * 0.45 + (t * 0.8 + rf * 0.9).sin()).sin() * 0.5 + 0.5).powf(3.0);
+                    out = add_color(out, pal[0].scale(ember * 0.22 * (1.0 - rf / 6.0)));
+                }
+                "space_flight" => {
+                    let horizon_r = 2.5 + ly * 1.8 + (cf - 10.0) * (lx * 0.18);
+                    let hdist = (rf - horizon_r).abs();
+                    if hdist < 1.1 {
+                        let hline = (1.0 - hdist / 1.1) * (0.28 + 0.35 * l_mag.max(r_mag));
+                        out = out.blend(pal[1], hline);
+                    }
+                    if eff_throttle > 0.1 {
+                        let warp = ((cf - 10.0).abs() / 10.0) * eff_throttle;
+                        out = add_color(out, pal[0].scale(warp * 0.42));
+                    }
+                }
+                "builder_tactical" => {
+                    if mouse_burst > 0.01 && row >= 1 && row <= 4 && col >= 14 {
+                        out = add_color(out, pal[1].scale(mouse_burst * 0.55));
+                    }
+                }
+                "trick_arcade" => {
+                    if r_mag > 0.12 {
+                        let dist = ((cf - (14.5 + rx * 4.0)).hypot(rf - (2.8 - ry * 2.0))).max(0.0);
+                        if dist < 5.5 {
+                            out = out.blend(pal[1], (1.0 - dist / 5.5) * r_mag * 0.72);
+                        }
+                    }
+                    if l_mag > 0.12 {
+                        let dist = ((cf - (4.5 + lx * 4.0)).hypot(rf - (2.8 - ly * 2.0))).max(0.0);
+                        if dist < 5.5 {
+                            out = out.blend(pal[0], (1.0 - dist / 5.5) * l_mag * 0.65);
+                        }
+                    }
+                }
+                "chill_audio_table" => {
+                    out = out.scale(0.88 + audio_glow * 0.85);
+                }
+                _ => {
+                    // open_world_hybrid
+                    if pad_w > 0.6 && eff_throttle > 0.1 {
+                        let side = (cf - 10.0).abs() / 10.0;
+                        out = out.blend(pal[1], side * eff_throttle * 0.42);
+                    } else if mouse_burst > 0.01 && col >= 14 {
+                        out = add_color(out, pal[0].scale(mouse_burst * 0.45));
+                    }
+                }
+            }
+
+            // Key highlights: clean on pad-primary games (zero WASD clutter!), crisp on KBM/hybrid
+            let (hl_col, hl_mix) = eval_context_key_highlight_with_mode(theme, &pal, row, col, t, pad_w, kbm_w);
+            if hl_mix > 0.0 {
+                out = out.blend(hl_col, hl_mix);
+            }
+
+            // Ripple wave equation overlay from controller analogs/triggers
+            let h_val = wave_h[row][col];
+            if h_val.abs() > 0.015 {
+                let mut ce = (h_val.abs() * 1.15).min(1.0);
+                let mut hue = wave_hue[row][col];
+                if h_val < 0.0 {
+                    hue = (hue + 0.12).rem_euclid(1.0);
+                    ce *= 0.55;
+                }
+                out = out.blend(Color::from_hsv_unit(hue, 0.92 - ce * 0.25, 1.0), ce * 0.88);
+            }
+
+            // Keyboard / mouse click ripples
+            for rp in &snap.ripples {
+                let age = snap.now.duration_since(rp.start).as_secs_f64();
+                if !(0.0..=1.25).contains(&age) {
+                    continue;
+                }
+                let dist = (cf - rp.col).hypot((rf - rp.row) * 1.38);
+                let delta = dist - age * (17.5 * spd);
+                if delta < 1.8 && delta > -4.8 {
+                    let env = (-(delta * delta) / 3.2).exp() * (1.0 - age / 1.25).powf(1.45);
+                    let osc = 0.5 + 0.5 * (delta * 2.1).cos();
+                    let anchor = (rp.col.round() as isize * 7 + rp.row.round() as isize * 13).rem_euclid(4) as usize;
+                    let rp_col = pal[anchor].blend(pal[(anchor + 1) % 4], (-delta / 3.6).clamp(0.0, 1.0));
+                    out = out.blend(rp_col, env * (0.35 + 0.65 * osc) * 0.92);
+                }
+            }
+
+            kbd[row * 21 + col] = out;
+        }
+    }
+
+    let live_primary = pal[0].blend(pal[1], eff_throttle * 0.45 + mouse_burst * 0.3);
+    let live_secondary = pal[1].blend(pal[2], eff_brake * 0.65);
+    (kbd, live_primary, live_secondary)
+}
+
+async fn run_controller_hud(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     ensure_controller_tracker_started();
+    ensure_key_tracker_started();
     let mut wave_h = [[0.0f64; 21]; 6];
     let mut wave_prev = [[0.0f64; 21]; 6];
     let mut wave_hue = [[0.0f64; 21]; 6];
-    let mut last_sim_t = 0.0f64;
+    let mut ticker = tokio::time::interval(Duration::from_millis(25));
+    let start = std::time::Instant::now();
 
-    run_reactive_loop(cancel, fleet, move |row, col, t, snap| {
-        if row == 0 && col == 0 && (last_sim_t == 0.0 || t - last_sim_t > 0.005) {
-            last_sim_t = t;
-            let ctl_st = get_controller_status();
-            let g_theme = &ctl_st.active_game_theme;
-            let sig_hue = |key: &str, fallback_idx: usize| -> f64 {
-                g_theme
-                    .event_map
-                    .get(key)
-                    .map(|s| s.crest_color.to_hsv_unit().0)
-                    .unwrap_or_else(|| g_theme.ambient_palette[fallback_idx].to_hsv_unit().0)
-            };
-            let l_hue = sig_hue("LStick", 0);
-            let r_hue = sig_hue("RStick", 1);
-            let lt_hue = sig_hue("LT", 2);
-            let rt_hue = sig_hue("RT", 3);
+    loop {
+        tokio::select! {
+            _ = cancel.changed() => return,
+            _ = ticker.tick() => {
+                mark_screen_sampler_active();
+                let t = start.elapsed().as_secs_f64();
+                let ctl_st = get_controller_status();
+                let g_theme = get_active_game_theme();
+                let snap = snapshot_reactive_keys();
+                let screen = get_screen_color_snapshot();
+                let aud = current_engine_audio_merged(arco_media::current_audio_state_for_effects);
 
-            let l_mag = ctl_st.input.left_stick_x.hypot(ctl_st.input.left_stick_y);
-            let r_mag = ctl_st.input.right_stick_x.hypot(ctl_st.input.right_stick_y);
-            if l_mag > 0.08 {
-                let lr = (2.8 - ctl_st.input.left_stick_y * 2.1).clamp(0.0, 5.0).round() as usize;
-                let lc = (4.5 + ctl_st.input.left_stick_x * 4.2).clamp(0.0, 20.0).round() as usize;
-                wave_h[lr][lc] += l_mag * 0.55;
-                wave_hue[lr][lc] = (l_hue + 0.04 * (t * 3.0).sin()).rem_euclid(1.0);
-            }
-            if r_mag > 0.08 {
-                let rr = (2.8 - ctl_st.input.right_stick_y * 2.1).clamp(0.0, 5.0).round() as usize;
-                let rc = (15.5 + ctl_st.input.right_stick_x * 4.2).clamp(0.0, 20.0).round() as usize;
-                wave_h[rr][rc] += r_mag * 0.55;
-                wave_hue[rr][rc] = (r_hue + 0.04 * (t * 3.0).cos()).rem_euclid(1.0);
-            }
-            if ctl_st.input.left_trigger > 0.08 {
-                let tc = (ctl_st.input.left_trigger * 10.0).min(10.0).round() as usize;
-                wave_h[0][tc] += ctl_st.input.left_trigger * 0.65;
-                wave_hue[0][tc] = lt_hue;
-            }
-            if ctl_st.input.right_trigger > 0.08 {
-                let tc = (20.0 - ctl_st.input.right_trigger * 10.0).max(10.0).round() as usize;
-                wave_h[0][tc] += ctl_st.input.right_trigger * 0.65;
-                wave_hue[0][tc] = rt_hue;
-            }
+                let sig_hue = |key: &str, fallback_idx: usize| -> f64 {
+                    g_theme
+                        .event_map
+                        .get(key)
+                        .map(|s| s.crest_color.to_hsv_unit().0)
+                        .unwrap_or_else(|| g_theme.ambient_palette[fallback_idx].to_hsv_unit().0)
+                };
+                let l_hue = sig_hue("LStick", 0);
+                let r_hue = sig_hue("RStick", 1);
+                let lt_hue = sig_hue("LT", 2);
+                let rt_hue = sig_hue("RT", 3);
 
-            let mut next_h = [[0.0f64; 21]; 6];
-            let mut next_hue = [[0.0f64; 21]; 6];
-            for r in 0..6usize {
-                for c in 0..21usize {
-                    let up = wave_h[r.saturating_sub(1)][c];
-                    let dn = wave_h[(r + 1).min(5)][c];
-                    let lf = wave_h[r][c.saturating_sub(1)];
-                    let rt = wave_h[r][(c + 1).min(20)];
-                    let lap = (up + dn + lf + rt) * 0.25;
-                    let mut v = (lap * 2.0 - wave_prev[r][c]) * 0.915;
-                    if v.abs() < 0.002 { v = 0.0; }
-                    next_h[r][c] = v.clamp(-1.5, 1.5);
-                    next_hue[r][c] = wave_hue[r][c] * 0.82 + 0.18 * (wave_hue[r][c.saturating_sub(1)] + wave_hue[r][(c + 1).min(20)]) * 0.5;
+                let l_mag = ctl_st.input.left_stick_x.hypot(ctl_st.input.left_stick_y);
+                let r_mag = ctl_st.input.right_stick_x.hypot(ctl_st.input.right_stick_y);
+                if l_mag > 0.08 {
+                    let lr = (2.8 - ctl_st.input.left_stick_y * 2.1).clamp(0.0, 5.0).round() as usize;
+                    let lc = (4.5 + ctl_st.input.left_stick_x * 4.2).clamp(0.0, 20.0).round() as usize;
+                    wave_h[lr][lc] += l_mag * 0.55;
+                    wave_hue[lr][lc] = (l_hue + 0.04 * (t * 3.0).sin()).rem_euclid(1.0);
                 }
+                if r_mag > 0.08 {
+                    let rr = (2.8 - ctl_st.input.right_stick_y * 2.1).clamp(0.0, 5.0).round() as usize;
+                    let rc = (15.5 + ctl_st.input.right_stick_x * 4.2).clamp(0.0, 20.0).round() as usize;
+                    wave_h[rr][rc] += r_mag * 0.55;
+                    wave_hue[rr][rc] = (r_hue + 0.04 * (t * 3.0).cos()).rem_euclid(1.0);
+                }
+                if ctl_st.input.left_trigger > 0.08 {
+                    let tc = (ctl_st.input.left_trigger * 10.0).min(10.0).round() as usize;
+                    wave_h[0][tc] += ctl_st.input.left_trigger * 0.65;
+                    wave_hue[0][tc] = lt_hue;
+                }
+                if ctl_st.input.right_trigger > 0.08 {
+                    let tc = (20.0 - ctl_st.input.right_trigger * 10.0).max(10.0).round() as usize;
+                    wave_h[0][tc] += ctl_st.input.right_trigger * 0.65;
+                    wave_hue[0][tc] = rt_hue;
+                }
+
+                let mut next_h = [[0.0f64; 21]; 6];
+                let mut next_hue = [[0.0f64; 21]; 6];
+                for r in 0..6usize {
+                    for c in 0..21usize {
+                        let up = wave_h[r.saturating_sub(1)][c];
+                        let dn = wave_h[(r + 1).min(5)][c];
+                        let lf = wave_h[r][c.saturating_sub(1)];
+                        let rt = wave_h[r][(c + 1).min(20)];
+                        let lap = (up + dn + lf + rt) * 0.25;
+                        let mut v = (lap * 2.0 - wave_prev[r][c]) * 0.915;
+                        if v.abs() < 0.002 { v = 0.0; }
+                        next_h[r][c] = v.clamp(-1.5, 1.5);
+                        next_hue[r][c] = wave_hue[r][c] * 0.82
+                            + 0.18 * (wave_hue[r][c.saturating_sub(1)] + wave_hue[r][(c + 1).min(20)]) * 0.5;
+                    }
+                }
+                wave_prev = wave_h;
+                wave_h = next_h;
+                wave_hue = next_hue;
+
+                let (base_kbd, live_primary, live_secondary) = render_game_mechanics_frame(
+                    &g_theme,
+                    &ctl_st.input,
+                    &snap,
+                    &screen,
+                    &wave_h,
+                    &wave_hue,
+                    aud.level,
+                    t,
+                );
+                // Layer 8BitDo button kinetic wave morphologies (BowWake, TidalBore, DiamondShock, SpiralVortex, CrossBeam)
+                let kbd = apply_controller_overlay_to_zone(KEYBOARD_ZONE, &base_kbd);
+
+                let mouse_flash = snap.last_mouse_click.and_then(|(ts, hue)| {
+                    let age = snap.now.duration_since(ts).as_secs_f64();
+                    if (0.0..0.45).contains(&age) {
+                        let intensity = (1.0 - age / 0.45).powf(1.5);
+                        let burst = if age < 0.08 {
+                            Color::WHITE.blend(Color::from_hsv_unit(hue, 0.9, 1.0), age / 0.08)
+                        } else {
+                            Color::from_hsv_unit(hue, 0.95, 1.0)
+                        };
+                        Some(burst.scale(intensity))
+                    } else {
+                        None
+                    }
+                });
+
+                let mut arrays = HashMap::new();
+                for (zi, z) in fleet.zones.iter().enumerate() {
+                    if zi == KEYBOARD_ZONE {
+                        arrays.insert(zi, kbd.clone());
+                    } else if z.led_count > 0 {
+                        let denom = z.led_count.max(1);
+                        let mut buf: Vec<Color> = (0..z.led_count)
+                            .map(|i| kbd[2 * 21 + ((i * 20) / denom).min(20)])
+                            .collect();
+                        if (5..=7).contains(&zi) {
+                            if let Some(flash) = mouse_flash {
+                                for c in &mut buf {
+                                    *c = add_color(*c, flash);
+                                }
+                            }
+                        }
+                        arrays.insert(zi, buf);
+                    }
+                }
+                fleet.set_zone_led_arrays_reactive(&arrays);
+                update_controller_rig_palette(live_primary, live_secondary);
             }
-            wave_prev = wave_h;
-            wave_h = next_h;
-            wave_hue = next_hue;
         }
-
-        let rf = row as f64;
-        let cf = col as f64;
-        let g_theme = get_active_game_theme();
-        let pal = g_theme.ambient_palette;
-        let spd = if g_theme.wave_speed_scale > 0.0 { g_theme.wave_speed_scale } else { 1.0 };
-
-        let (ocean, pal_pos) = match g_theme.motion_hint.as_str() {
-            "tactical_scan" => {
-                let beam = ((cf - (t * 4.2 * spd) % 21.0) * 0.45).cos();
-                let o = 0.65 * beam + 0.35 * (rf * 0.75 - t * 1.1 * spd).sin();
-                (o, t * 0.34 * spd + cf * 0.11 + o * 0.45)
-            }
-            "neon_stream" => {
-                let o = ((cf * 0.30 - t * 2.0 * spd + rf * 0.25).sin() + (cf * 0.14 - t * 1.3 * spd - rf * 0.35).cos()) * 0.5;
-                (o, t * 0.42 * spd + cf * 0.12 + rf * 0.10 + o * 0.55)
-            }
-            "ember_hearth" => {
-                let o = ((cf * 0.28 + t * 1.1 * spd + rf * 0.55).sin() + (cf * 0.36 - t * 0.9 * spd + rf * 0.42).cos()) * 0.5;
-                (o, t * 0.24 * spd + (5.0 - rf) * 0.16 + o * 0.60)
-            }
-            "aurora_curtain" => {
-                let o = ((cf * 0.18 + t * 0.95 * spd + (rf * 0.5 + t * 0.5).sin()).sin() + (cf * 0.24 - t * 0.75 * spd + rf * 0.30).cos()) * 0.5;
-                (o, t * 0.26 * spd + cf * 0.08 + o * 0.70)
-            }
-            "phosphor_rain" => {
-                let drop = (rf * 0.95 - t * 2.4 * spd + (cf * 1.7).sin() * 2.2).sin();
-                (drop * 0.85, t * 0.28 * spd + cf * 0.07 + rf * 0.12 + drop * 0.45)
-            }
-            _ => {
-                let o = ((cf * 0.24 - t * 1.25 * spd + rf * 0.42).sin() + (cf * 0.17 + t * 0.90 * spd - rf * 0.52).cos()) * 0.5;
-                (o, t * 0.30 * spd + cf * 0.09 + rf * 0.14 + o * 0.65)
-            }
-        };
-        let mut out = blend_palette(&pal, pal_pos).scale(0.28 + 0.16 * (0.5 + 0.5 * ocean));
-
-        let (hl_col, hl_mix) = eval_context_key_highlight(&g_theme, row, col, t);
-        if hl_mix > 0.0 {
-            out = out.blend(hl_col, hl_mix);
-        }
-
-        let h_val = wave_h[row][col];
-        if h_val.abs() > 0.015 {
-            let mut ce = (h_val.abs() * 1.15).min(1.0);
-            let mut hue = wave_hue[row][col];
-            if h_val < 0.0 {
-                hue = (hue + 0.12).rem_euclid(1.0);
-                ce *= 0.55;
-            }
-            out = out.blend(Color::from_hsv_unit(hue, 0.92 - ce * 0.25, 1.0), ce * 0.88);
-        }
-
-        for rp in &snap.ripples {
-            let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.25).contains(&age) { continue; }
-            let dist = (cf - rp.col).hypot((rf - rp.row) * 1.38);
-            let delta = dist - age * (17.5 * spd);
-            if delta < 1.8 && delta > -4.8 {
-                let env = (-(delta * delta) / 3.2).exp() * (1.0 - age / 1.25).powf(1.45);
-                let osc = 0.5 + 0.5 * (delta * 2.1).cos();
-                let anchor = (rp.col.round() as isize * 7 + rp.row.round() as isize * 13).rem_euclid(4) as usize;
-                let rp_col = g_theme.ambient_palette[anchor].blend(g_theme.ambient_palette[(anchor + 1) % 4], (-delta / 3.6).clamp(0.0, 1.0));
-                out = out.blend(rp_col, env * (0.35 + 0.65 * osc) * 0.92);
-            }
-        }
-        out
-    }).await;
+    }
 }
 
 pub fn eval_context_key_highlight(th: &GameGenerativeTheme, row: usize, col: usize, t: f64) -> (Color, f64) {
-    let (p0, p1, p2) = (th.ambient_palette[0], th.ambient_palette[1], th.ambient_palette[2]);
+    let kbm_w = if th.input_mode == "pad" { 0.0 } else { 1.0 };
+    eval_context_key_highlight_with_mode(th, &th.ambient_palette, row, col, t, 1.0 - kbm_w, kbm_w)
+}
+
+fn eval_context_key_highlight_with_mode(
+    th: &GameGenerativeTheme,
+    pal: &[Color; 4],
+    row: usize,
+    col: usize,
+    t: f64,
+    pad_w: f64,
+    kbm_w: f64,
+) -> (Color, f64) {
+    let (p0, p1, p2) = (pal[0], pal[1], pal[2]);
     let breath = 0.42 + 0.14 * ((t * 1.6 + col as f64 * 0.15).sin() + 1.0) * 0.5;
+    let is_esc = row == 0 && col == 0;
+    let is_enter = row == 3 && (13..=15).contains(&col);
+
+    // Pad-primary games keep the matrix clean (only subtle ESC/Enter utility anchors)
+    if pad_w >= 0.75 && th.kind == "game" {
+        if is_esc {
+            return (p2, breath * 0.42);
+        }
+        if is_enter {
+            return (p0, breath * 0.25);
+        }
+        return (Color::BLACK, 0.0);
+    }
+
     let is_wasd = (row == 2 && col == 3) || (row == 3 && (2..=4).contains(&col));
     let is_arrows = (row == 4 && col == 15) || (row == 5 && (14..=16).contains(&col));
     let is_space = row == 5 && (5..=9).contains(&col);
-    let is_enter = row == 3 && (13..=15).contains(&col);
-    let is_esc = row == 0 && col == 0;
     let is_mods = ((row == 4 || row == 5) && col <= 1) || (row == 5 && (col == 4 || col == 12 || col == 13));
     let is_f1_f12 = row == 0 && (1..=12).contains(&col);
     let is_num = row == 1 && (1..=10).contains(&col);
+    let w_scale = if th.kind == "game" { kbm_w.max(0.20) } else { 1.0 };
 
     match th.key_profile.as_str() {
         "fps_wasd" => {
-            if is_wasd { return (p0, breath * 1.15); }
-            if (row == 2 && matches!(col, 2 | 4 | 5)) || (row == 3 && matches!(col, 5 | 6)) || is_space { return (p1, breath * 0.90); }
-            if is_num && col <= 5 { return (p2, breath * 0.72); }
+            if is_wasd { return (p0, breath * 1.15 * w_scale); }
+            if (row == 2 && matches!(col, 2 | 4 | 5)) || (row == 3 && matches!(col, 5 | 6)) || is_space { return (p1, breath * 0.90 * w_scale); }
+            if is_num && col <= 5 { return (p2, breath * 0.72 * w_scale); }
         }
         "rpg_spellbar" => {
-            if is_num { return (p1, breath * 1.05); }
-            if is_f1_f12 && col <= 4 { return (p2, breath * 0.85); }
-            if is_wasd || (row == 2 && col == 9) || (row == 4 && col == 9) { return (p0, breath * 0.95); }
+            if is_num { return (p1, breath * 1.05 * w_scale); }
+            if is_f1_f12 && col <= 4 { return (p2, breath * 0.85 * w_scale); }
+            if is_wasd || (row == 2 && col == 9) || (row == 4 && col == 9) { return (p0, breath * 0.95 * w_scale); }
         }
         "rts_grid" => {
-            if is_num || is_arrows { return (p1, breath * 1.00); }
-            if is_mods || (row == 3 && (col == 2 || col == 3)) || (row == 4 && col == 7) { return (p0, breath * 0.88); }
+            if is_num || is_arrows { return (p1, breath * 1.00 * w_scale); }
+            if is_mods || (row == 3 && (col == 2 || col == 3)) || (row == 4 && col == 7) { return (p0, breath * 0.88 * w_scale); }
         }
         "racing_sim" => {
-            if is_wasd || is_arrows || is_space { return (p0, breath * 1.15); }
-            if row == 2 && matches!(col, 2 | 4 | 5) { return (p1, breath * 0.85); }
+            if is_wasd || is_arrows || is_space { return (p0, breath * 1.15 * w_scale); }
+            if row == 2 && matches!(col, 2 | 4 | 5) { return (p1, breath * 0.85 * w_scale); }
         }
         "arcade_pad" | "retro_dos" => {
-            if is_wasd || is_arrows || is_space || is_enter { return (p0, breath * 1.05); }
-            if (row == 4 && (3..=5).contains(&col)) || (is_f1_f12 && col <= 4) { return (p1, breath * 0.90); }
+            if is_wasd || is_arrows || is_space || is_enter { return (p0, breath * 1.05 * w_scale); }
+            if (row == 4 && (3..=5).contains(&col)) || (is_f1_f12 && col <= 4) { return (p1, breath * 0.90 * w_scale); }
         }
         "ide_code" | "terminal_shell" => {
             if (row == 2 && col <= 1) || is_enter || is_mods || (row == 0 && matches!(col, 5 | 10 | 11 | 12)) { return (p0, breath * 0.95); }
@@ -485,4 +840,86 @@ pub fn eval_context_key_highlight(th: &GameGenerativeTheme, row: usize, col: usi
     }
     if is_esc { return (p2, breath * 0.70); }
     (Color::BLACK, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_hid::synthesize_context_theme;
+
+    fn empty_snap() -> ReactiveSnapshot {
+        let now = std::time::Instant::now();
+        ReactiveSnapshot {
+            now,
+            last_press: [[None; 21]; 6],
+            key_hue: [[0.0; 21]; 6],
+            heat: [[0.0; 21]; 6],
+            ripples: Vec::new(),
+            cursor_row: 2.5,
+            cursor_col: 9.5,
+            last_key_time: None,
+            last_mouse_click: None,
+            keys_per_sec: 0.0,
+        }
+    }
+
+    #[test]
+    fn podracer_pad_mode_skips_wasd_clutter_and_reacts_to_triggers() {
+        let th = synthesize_context_theme("steam_4078430", "STAR WARS: Galactic Racer™", "steam", "game", "");
+        let snap = empty_snap();
+        let screen = ScreenColorSnapshot::default();
+        let wh = [[0.0f64; 21]; 6];
+        let whue = [[0.0f64; 21]; 6];
+
+        // Idle W key should NOT receive bright WASD highlight on pad-primary podracer
+        let (_, hl_w) = eval_context_key_highlight(&th, 2, 3, 1.0);
+        assert_eq!(hl_w, 0.0, "pad-primary podracer should not clutter WASD keys");
+
+        let idle_inp = ControllerInputState::default();
+        let (kbd_idle, _, _) = render_game_mechanics_frame(&th, &idle_inp, &snap, &screen, &wh, &whue, 0.0, 1.0);
+
+        let boost_inp = ControllerInputState {
+            active: true,
+            right_trigger: 1.0,
+            ..Default::default()
+        };
+        let (kbd_boost, p1, _) = render_game_mechanics_frame(&th, &boost_inp, &snap, &screen, &wh, &whue, 0.2, 1.0);
+        assert_ne!(kbd_idle[2 * 21], kbd_boost[2 * 21], "RT throttle must flare outer pod-engine rail");
+        assert!(!p1.is_black());
+
+        let brake_inp = ControllerInputState {
+            active: true,
+            left_trigger: 1.0,
+            ..Default::default()
+        };
+        let (kbd_brake, _, p2) = render_game_mechanics_frame(&th, &brake_inp, &snap, &screen, &wh, &whue, 0.0, 1.0);
+        assert_ne!(kbd_idle[2 * 21 + 10], kbd_brake[2 * 21 + 10], "LT brake must wash crimson inward");
+        assert!(p2.r > p2.g, "brake secondary palette should pull crimson");
+    }
+
+    #[test]
+    fn screen_color_snapshot_blends_live_level_colors() {
+        let th = synthesize_context_theme("steam_4078430", "STAR WARS: Galactic Racer™", "steam", "game", "");
+        let snap = empty_snap();
+        let wh = [[0.0f64; 21]; 6];
+        let whue = [[0.0f64; 21]; 6];
+        let inp = ControllerInputState::default();
+
+        let screen_off = ScreenColorSnapshot::default();
+        let (kbd_off, _, _) = render_game_mechanics_frame(&th, &inp, &snap, &screen_off, &wh, &whue, 0.0, 1.0);
+
+        let emerald = Color::new(10, 245, 90);
+        let screen_on = ScreenColorSnapshot {
+            enabled: true,
+            blend: 0.85,
+            valid: true,
+            validity: 1.0,
+            grid: [[emerald; 21]; 6],
+            palette: [emerald; 4],
+            avg_color: emerald,
+            last_sample_ms: 0.7,
+        };
+        let (kbd_on, _, _) = render_game_mechanics_frame(&th, &inp, &snap, &screen_on, &wh, &whue, 0.0, 1.0);
+        assert!(kbd_on[2 * 21 + 10].g > kbd_off[2 * 21 + 10].g + 60, "live emerald screen should shift mid-matrix green strongly");
+    }
 }

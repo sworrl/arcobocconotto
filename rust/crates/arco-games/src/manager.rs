@@ -11,8 +11,14 @@ use std::sync::{
 use std::time::Duration;
 
 use arco_core::{config_file, write_json_atomic, GameGenerativeTheme};
-use arco_hid::{get_active_game_theme, set_active_game_theme, synthesize_context_theme};
+use arco_hid::{
+    get_active_game_theme, set_active_game_theme, set_screen_color_config,
+    synthesize_context_theme,
+};
 
+use crate::artwork::{
+    enrich_theme_with_cached_artwork, enrich_theme_with_steam_artwork, get_steam_artwork_palette,
+};
 use crate::catalog::{is_ignored_process, is_ignored_steam_app, UNIVERSAL_CATALOG};
 use crate::emulation::{
     clean_rom_title, extract_rom_path_from_cmdline, parse_emulator_window_title, sanitize_id,
@@ -57,6 +63,8 @@ pub struct GameProfile {
     pub generative_theme: GameGenerativeTheme,
     pub enabled: bool,
     pub auto_detected: bool,
+    #[serde(default)]
+    pub user_customized: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_played: String,
 }
@@ -117,6 +125,10 @@ pub struct GamesConfig {
     pub app_switch_style: String,
     pub auto_restore: bool,
     pub notify_on_switch: bool,
+    #[serde(default = "def_true")]
+    pub screen_color_sync: bool,
+    #[serde(default = "def_screen_blend")]
+    pub screen_color_blend: f64,
     #[serde(default = "def_dos")]
     pub fallback_dos_effect: String,
     #[serde(default = "def_gen")]
@@ -131,6 +143,8 @@ pub struct GamesConfig {
     pub profiles: HashMap<String, GameProfile>,
 }
 
+fn def_true() -> bool { true }
+fn def_screen_blend() -> f64 { 0.72 }
 fn def_dos() -> String { "game_retro_dos".to_string() }
 fn def_gen() -> String { "game_generative".to_string() }
 
@@ -142,6 +156,8 @@ impl Default for GamesConfig {
             app_switch_style: APP_SWITCH_WAVES.to_string(),
             auto_restore: true,
             notify_on_switch: true,
+            screen_color_sync: true,
+            screen_color_blend: def_screen_blend(),
             fallback_dos_effect: def_dos(),
             fallback_wine_effect: def_gen(),
             fallback_steam_effect: def_gen(),
@@ -227,16 +243,18 @@ fn scan_steam_libraries(home: &Path, drives: &[PathBuf]) -> Vec<GameProfile> {
                 id: format!("steam_{app_id}"),
                 name,
                 platform: "steam".to_string(),
-                kind: th.kind,
-                category: th.category,
+                kind: th.kind.clone(),
+                category: th.category.clone(),
                 source: "steam".to_string(),
                 installed: true,
                 steam_app_id: app_id.clone(),
                 install_dir,
                 launch_uri: format!("steam://rungameid/{app_id}"),
-                effect: th.recommended_effect,
+                effect: th.recommended_effect.clone(),
+                generative_theme: th,
                 enabled: true,
                 auto_detected: true,
+                user_customized: false,
                 ..Default::default()
             });
         }
@@ -269,27 +287,53 @@ impl GamesManager {
         if !matches!(cfg.app_switch_style.as_str(), APP_SWITCH_WAVES | APP_SWITCH_FULL | APP_SWITCH_OFF) {
             cfg.app_switch_style = APP_SWITCH_WAVES.to_string();
         }
+        cfg.screen_color_blend = cfg.screen_color_blend.clamp(0.0, 1.0);
+        set_screen_color_config(cfg.screen_color_sync, cfg.screen_color_blend);
 
         for seed in UNIVERSAL_CATALOG {
             let th = synthesize_context_theme(seed.id, seed.name, seed.platform, seed.kind, seed.category);
-            cfg.profiles.entry(seed.id.to_string()).or_insert_with(|| GameProfile {
-                id: seed.id.to_string(),
-                name: seed.name.to_string(),
-                platform: seed.platform.to_string(),
-                kind: th.kind.clone(),
-                category: th.category.clone(),
-                source: seed.source.to_string(),
-                installed: false,
-                steam_app_id: seed.steam_app_id.to_string(),
-                executables: seed.executables.iter().map(|s| (*s).to_string()).collect(),
-                window_match: seed.window_match.iter().map(|s| (*s).to_string()).collect(),
-                install_dir: seed.install_dir.to_string(),
-                effect: if seed.effect.is_empty() { th.recommended_effect.clone() } else { seed.effect.to_string() },
-                generative_theme: th,
-                enabled: true,
-                auto_detected: true,
-                ..Default::default()
-            });
+            if let Some(ex) = cfg.profiles.get_mut(seed.id) {
+                if ex.executables.is_empty() && !seed.executables.is_empty() {
+                    ex.executables = seed.executables.iter().map(|s| (*s).to_string()).collect();
+                }
+                if ex.steam_app_id.is_empty() && !seed.steam_app_id.is_empty() {
+                    ex.steam_app_id = seed.steam_app_id.to_string();
+                }
+            } else {
+                cfg.profiles.insert(seed.id.to_string(), GameProfile {
+                    id: seed.id.to_string(),
+                    name: seed.name.to_string(),
+                    platform: seed.platform.to_string(),
+                    kind: th.kind.clone(),
+                    category: th.category.clone(),
+                    source: seed.source.to_string(),
+                    installed: false,
+                    steam_app_id: seed.steam_app_id.to_string(),
+                    executables: seed.executables.iter().map(|s| (*s).to_string()).collect(),
+                    window_match: seed.window_match.iter().map(|s| (*s).to_string()).collect(),
+                    install_dir: seed.install_dir.to_string(),
+                    effect: if seed.effect.is_empty() { th.recommended_effect.clone() } else { seed.effect.to_string() },
+                    generative_theme: th,
+                    enabled: true,
+                    auto_detected: true,
+                    user_customized: false,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Refresh auto-detected game profiles so newly added bespoke rules, input modes,
+        // and mechanics profiles apply cleanly without wiping games.json.
+        for prof in cfg.profiles.values_mut() {
+            if prof.auto_detected && !prof.user_customized && prof.kind == "game" {
+                let mut th = synthesize_context_theme(&prof.id, &prof.name, &prof.platform, &prof.kind, &prof.category);
+                if !prof.steam_app_id.is_empty() {
+                    enrich_theme_with_cached_artwork(&mut th, &prof.steam_app_id);
+                }
+                prof.category = th.category.clone();
+                prof.effect = th.recommended_effect.clone();
+                prof.generative_theme = th;
+            }
         }
 
         let _ = write_json_atomic(&p, &cfg, false);
@@ -330,6 +374,24 @@ impl GamesManager {
         *self.rom_catalog.write().unwrap() = roms;
         *self.rom_systems.write().unwrap() = summaries.clone();
 
+        // Warm Steam artwork cache outside the cfg write lock so HTTP requests never stall on disk/decode.
+        let mut art_ids: HashSet<String> = steam_games
+            .iter()
+            .filter(|g| !g.steam_app_id.is_empty())
+            .map(|g| g.steam_app_id.clone())
+            .collect();
+        {
+            let cfg_r = self.cfg.read().unwrap();
+            for p in cfg_r.profiles.values() {
+                if !p.steam_app_id.is_empty() {
+                    art_ids.insert(p.steam_app_id.clone());
+                }
+            }
+        }
+        for aid in &art_ids {
+            let _ = get_steam_artwork_palette(aid);
+        }
+
         let mut added = 0usize;
         let mut cfg = self.cfg.write().unwrap();
         for g in steam_games {
@@ -337,8 +399,24 @@ impl GamesManager {
                 ex.installed = true;
                 if ex.install_dir.is_empty() { ex.install_dir = g.install_dir; }
                 if ex.launch_uri.is_empty() { ex.launch_uri = g.launch_uri; }
+                if ex.steam_app_id.is_empty() { ex.steam_app_id = g.steam_app_id.clone(); }
+                if ex.auto_detected && !ex.user_customized && ex.kind == "game" {
+                    let mut th = synthesize_context_theme(&ex.id, &ex.name, &ex.platform, &ex.kind, &ex.category);
+                    if !ex.steam_app_id.is_empty() {
+                        enrich_theme_with_cached_artwork(&mut th, &ex.steam_app_id);
+                    }
+                    ex.category = th.category.clone();
+                    ex.effect = th.recommended_effect.clone();
+                    ex.generative_theme = th;
+                } else if !ex.steam_app_id.is_empty() {
+                    enrich_theme_with_cached_artwork(&mut ex.generative_theme, &ex.steam_app_id);
+                }
             } else {
-                cfg.profiles.insert(g.id.clone(), g);
+                let mut g_new = g;
+                if !g_new.steam_app_id.is_empty() {
+                    enrich_theme_with_cached_artwork(&mut g_new.generative_theme, &g_new.steam_app_id);
+                }
+                cfg.profiles.insert(g_new.id.clone(), g_new);
                 added += 1;
             }
         }
@@ -400,6 +478,8 @@ impl GamesManager {
         app_style: Option<&str>,
         auto_restore: Option<bool>,
         notify_on_switch: Option<bool>,
+        screen_color_sync: Option<bool>,
+        screen_color_blend: Option<f64>,
     ) {
         let mut cfg = self.cfg.write().unwrap();
         if let Some(v) = auto_game { cfg.auto_game_mode = v; }
@@ -412,6 +492,9 @@ impl GamesManager {
         }
         if let Some(v) = auto_restore { cfg.auto_restore = v; }
         if let Some(v) = notify_on_switch { cfg.notify_on_switch = v; }
+        if let Some(v) = screen_color_sync { cfg.screen_color_sync = v; }
+        if let Some(v) = screen_color_blend { cfg.screen_color_blend = v.clamp(0.0, 1.0); }
+        set_screen_color_config(cfg.screen_color_sync, cfg.screen_color_blend);
         let _ = write_json_atomic(&self.cfg_path, &*cfg, false);
     }
 
@@ -419,11 +502,15 @@ impl GamesManager {
         if prof.id.is_empty() {
             prof.id = sanitize_id(&format!("{}_{}", prof.platform, prof.name));
         }
-        let th = synthesize_context_theme(&prof.id, &prof.name, &prof.platform, &prof.kind, &prof.category);
+        let mut th = synthesize_context_theme(&prof.id, &prof.name, &prof.platform, &prof.kind, &prof.category);
+        if !prof.steam_app_id.is_empty() {
+            enrich_theme_with_steam_artwork(&mut th, &prof.steam_app_id);
+        }
         if prof.kind.is_empty() { prof.kind = th.kind.clone(); }
         if prof.category.is_empty() { prof.category = th.category.clone(); }
         if prof.effect.is_empty() { prof.effect = th.recommended_effect.clone(); }
         prof.generative_theme = th;
+        prof.user_customized = true;
         let out = prof.clone();
         let mut cfg = self.cfg.write().unwrap();
         cfg.profiles.insert(prof.id.clone(), prof);
@@ -477,7 +564,10 @@ impl GamesManager {
             enabled: true,
             ..Default::default()
         });
-        let th = synthesize_context_theme(&prof.id, &prof.name, &prof.platform, &prof.kind, &prof.category);
+        let mut th = synthesize_context_theme(&prof.id, &prof.name, &prof.platform, &prof.kind, &prof.category);
+        if !prof.steam_app_id.is_empty() {
+            enrich_theme_with_steam_artwork(&mut th, &prof.steam_app_id);
+        }
         set_active_game_theme(th.clone());
         prof.generative_theme = th.clone();
         let eff = if force_generative || prof.effect.is_empty() {
@@ -525,7 +615,10 @@ impl GamesManager {
             .values()
             .map(|p| {
                 let mut cp = p.clone();
-                let th = synthesize_context_theme(&cp.id, &cp.name, &cp.platform, &cp.kind, &cp.category);
+                let mut th = synthesize_context_theme(&cp.id, &cp.name, &cp.platform, &cp.kind, &cp.category);
+                if !cp.steam_app_id.is_empty() {
+                    enrich_theme_with_cached_artwork(&mut th, &cp.steam_app_id);
+                }
                 if cp.kind.is_empty() { cp.kind = th.kind.clone(); }
                 if cp.category.is_empty() { cp.category = th.category.clone(); }
                 cp.generative_theme = th;
@@ -603,7 +696,12 @@ impl GamesManager {
                 let sid = format!("steam_{aid}");
                 if let Some(p) = cfg.profiles.get(&sid) {
                     if p.enabled {
-                        detected_game = Some((p.id.clone(), p.name.clone(), p.platform.clone(), p.kind.clone(), p.category.clone(), String::new(), String::new(), String::new(), p.effect.clone(), 0, String::new()));
+                        let (matched_pid, matched_exe) = procs
+                            .iter()
+                            .find(|pr| p.executables.iter().any(|ex| ex.eq_ignore_ascii_case(&pr.exe_name)))
+                            .map(|pr| (pr.pid, pr.exe_name.clone()))
+                            .unwrap_or_default();
+                        detected_game = Some((p.id.clone(), p.name.clone(), p.platform.clone(), p.kind.clone(), p.category.clone(), String::new(), String::new(), String::new(), p.effect.clone(), matched_pid, matched_exe));
                     }
                 }
             }
@@ -665,7 +763,16 @@ impl GamesManager {
                 !a.running || a.game_id != gid
             };
             if need_switch {
-                let th = synthesize_context_theme(&gid, &gname, &plat, &kind, &cat);
+                let mut th = synthesize_context_theme(&gid, &gname, &plat, &kind, &cat);
+                let steam_aid = cfg
+                    .profiles
+                    .get(&gid)
+                    .map(|p| p.steam_app_id.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| gid.strip_prefix("steam_"));
+                if let Some(aid) = steam_aid {
+                    enrich_theme_with_steam_artwork(&mut th, aid);
+                }
                 set_active_game_theme(th.clone());
                 let cur = coord.current_effect();
                 if !cur.is_empty() && cur != "off" && !cur.starts_with("notify_") {
@@ -801,6 +908,8 @@ impl GamesManager {
         let stop_c = Arc::clone(&stop);
         let me_poll = Arc::clone(self);
         std::thread::spawn(move || {
+            // Wait for daemon's 1.5s load_and_restore_state() so active game mode isn't overwritten on boot.
+            std::thread::sleep(Duration::from_millis(1850));
             while !stop_c.load(Ordering::Relaxed) {
                 me_poll.poll_once(&coord);
                 std::thread::sleep(Duration::from_millis(850));
