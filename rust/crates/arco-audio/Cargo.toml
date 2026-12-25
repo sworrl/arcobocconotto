@@ -1,0 +1,14 @@
+[package]
+name = "arco-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arco-core = { path = "../arco-core" }
+chrono.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

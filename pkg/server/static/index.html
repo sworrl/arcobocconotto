@@ -1,0 +1,2146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>arcobocconotto - RGB Fleet Controller</title>
+<style>
+  :root {
+    --bg-primary: #0b0c10;
+    --bg-card: #131620;
+    --bg-card-hover: #1b1f2e;
+    --border-color: #222738;
+    --accent-purple: #9d4edd;
+    --accent-cyan: #00f0ff;
+    --accent-magenta: #ff007f;
+    --text-main: #f0f2f8;
+    --text-muted: #8c93a8;
+    --danger: #e63946;
+    --danger-hover: #ff4d5a;
+    --success: #00f5d4;
+    --warn: #ffb703;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background-color: var(--bg-primary);
+    color: var(--text-main);
+    min-height: 100vh;
+    padding: 1.5rem 1rem 2.5rem;
+    display: flex;
+    justify-content: center;
+  }
+
+  .container {
+    width: 100%;
+    max-width: 1080px;
+  }
+
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-bottom: 1.25rem;
+    padding-bottom: 0.9rem;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+  }
+
+  .brand h1 {
+    font-size: 1.5rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-main);
+  }
+
+  .brand-tag {
+    font-size: 0.72rem;
+    background: #1f253d;
+    color: var(--accent-cyan);
+    padding: 0.22rem 0.62rem;
+    border-radius: 999px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .ws-pill {
+    font-size: 0.72rem;
+    padding: 0.22rem 0.6rem;
+    border-radius: 999px;
+    background: #1a1f2e;
+    color: var(--text-muted);
+    border: 1px solid var(--border-color);
+    font-weight: 600;
+  }
+  .ws-pill.live {
+    background: rgba(0, 245, 212, 0.12);
+    color: var(--success);
+    border-color: rgba(0, 245, 212, 0.45);
+  }
+  .ws-pill.err {
+    background: rgba(230, 57, 70, 0.16);
+    color: #ff6b78;
+    border-color: rgba(230, 57, 70, 0.5);
+  }
+
+  .conn-banner {
+    display: none;
+    background: rgba(230, 57, 70, 0.16);
+    border: 1px solid var(--danger);
+    color: #ffd6da;
+    border-radius: 10px;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1rem;
+    font-size: 0.85rem;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+  }
+  .conn-banner.show { display: flex; }
+
+  .toast-bar {
+    position: fixed;
+    bottom: 1.25rem;
+    right: 1.25rem;
+    z-index: 999;
+    background: #161b2a;
+    border: 1px solid var(--accent-cyan);
+    color: var(--text-main);
+    padding: 0.65rem 1rem;
+    border-radius: 8px;
+    font-size: 0.82rem;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(10px);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+  .toast-bar.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .toast-bar.err {
+    border-color: var(--danger);
+    color: #ffd0d5;
+  }
+
+  .status-bar {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 0.95rem 1.2rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-bottom: 1.25rem;
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+  }
+
+  .status-info {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .status-indicator {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #444;
+    transition: background 0.3s, box-shadow 0.3s;
+    flex-shrink: 0;
+  }
+
+  .status-indicator.active {
+    background: var(--success);
+    box-shadow: 0 0 12px var(--success);
+  }
+
+  .status-text {
+    font-size: 0.94rem;
+    color: var(--text-muted);
+  }
+
+  .status-text strong {
+    color: var(--text-main);
+    text-transform: capitalize;
+  }
+
+  .controls-bar {
+    display: flex;
+    gap: 0.75rem;
+    align-items: center;
+    margin-bottom: 1.15rem;
+    flex-wrap: wrap;
+  }
+
+  .search-box {
+    flex: 1;
+    min-width: 220px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0.62rem 0.95rem;
+    color: var(--text-main);
+    font-size: 0.88rem;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+
+  .search-box:focus {
+    border-color: var(--accent-cyan);
+  }
+
+  .cat-pills {
+    display: flex;
+    gap: 0.4rem;
+    overflow-x: auto;
+    padding-bottom: 0.4rem;
+    margin-bottom: 1.25rem;
+    scrollbar-width: thin;
+  }
+
+  .cat-btn {
+    background: #141724;
+    color: var(--text-muted);
+    border: 1px solid var(--border-color);
+    padding: 0.4rem 0.8rem;
+    border-radius: 20px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.2s ease;
+  }
+
+  .cat-btn:hover, .cat-btn.active {
+    background: var(--accent-purple);
+    color: #fff;
+    border-color: var(--accent-purple);
+  }
+
+  .btn-stop {
+    background: var(--danger);
+    color: #fff;
+    border: none;
+    padding: 0.56rem 1.05rem;
+    border-radius: 8px;
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+
+  .btn-stop:hover {
+    background: var(--danger-hover);
+    transform: translateY(-1px);
+  }
+
+  .btn-stop.blackout-active {
+    background: linear-gradient(135deg, #00f5d4 0%, #38bdf8 100%);
+    color: #0b0c10;
+    box-shadow: 0 0 14px rgba(0, 245, 212, 0.45);
+  }
+
+  .btn-stop.blackout-active:hover {
+    background: linear-gradient(135deg, #38bdf8 0%, #00f5d4 100%);
+  }
+
+  .btn-tray {
+    background: #1f253d;
+    color: var(--accent-cyan);
+    border: 1px solid var(--accent-cyan);
+    padding: 0.46rem 0.85rem;
+    border-radius: 8px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+
+  .btn-tray:hover {
+    background: var(--accent-cyan);
+    color: #0b0c10;
+  }
+
+  .btn-tray.muted {
+    border-color: #36415c;
+    color: var(--text-muted);
+    background: #151926;
+  }
+  .btn-tray.muted:hover {
+    border-color: var(--accent-cyan);
+    color: var(--accent-cyan);
+    background: #1b2234;
+  }
+
+  .game-panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 1.05rem 1.2rem;
+    margin-bottom: 1.25rem;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+  }
+
+  .game-panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .game-panel-title {
+    font-size: 0.94rem;
+    font-weight: 700;
+    color: var(--accent-cyan);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .game-badge {
+    font-size: 0.74rem;
+    padding: 0.2rem 0.58rem;
+    border-radius: 999px;
+    background: #1c2536;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .game-badge.playing {
+    background: rgba(0, 245, 212, 0.15);
+    color: var(--success);
+    border: 1px solid var(--success);
+  }
+
+  .game-badge.warn {
+    background: rgba(255, 183, 3, 0.16);
+    color: var(--warn);
+    border: 1px solid rgba(255, 183, 3, 0.5);
+  }
+
+  .game-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 0.7rem;
+    max-height: 440px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+
+  .game-row {
+    background: #0f121b;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0.65rem 0.82rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    transition: border-color 0.2s;
+  }
+
+  .game-row:hover {
+    border-color: #3a4468;
+  }
+
+  .game-row-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .game-title {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-main);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .game-platform {
+    font-size: 0.68rem;
+    background: #1f253d;
+    color: var(--accent-cyan);
+    padding: 0.12rem 0.42rem;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+
+  .kind-pill {
+    font-size: 0.64rem;
+    font-weight: 700;
+    padding: 0.1rem 0.38rem;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .kind-pill.game { background: rgba(255, 0, 127, 0.16); color: #ff6aa8; }
+  .kind-pill.app { background: rgba(0, 240, 255, 0.14); color: #38e8ff; }
+  .kind-pill.emulator { background: rgba(157, 78, 221, 0.22); color: #c99eff; }
+  .kind-pill.inst { background: rgba(0, 245, 212, 0.16); color: #00f5d4; }
+
+  .game-arch {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .game-controls-row {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+  }
+
+  .btn-mini {
+    background: #1a2338;
+    color: var(--accent-cyan);
+    border: 1px solid #2d3c5e;
+    border-radius: 6px;
+    padding: 0.32rem 0.55rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .btn-mini:hover {
+    background: var(--accent-cyan);
+    color: #0b0c10;
+    border-color: var(--accent-cyan);
+  }
+
+  .ctx-filters {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.7rem;
+    align-items: center;
+  }
+
+  .game-select {
+    width: 100%;
+    background: #161a28;
+    color: var(--text-main);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 0.35rem 0.5rem;
+    font-size: 0.78rem;
+    outline: none;
+  }
+
+  .zone-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.38rem;
+  }
+  .zone-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.72rem;
+    background: #0f121b;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 0.25rem 0.52rem;
+    color: var(--text-muted);
+  }
+  .zone-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #555;
+  }
+  .zone-dot.on {
+    background: var(--success);
+    box-shadow: 0 0 6px var(--success);
+  }
+
+  .section-title {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--accent-cyan);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin: 1.5rem 0 0.8rem 0;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 0.82rem;
+    margin-bottom: 1.4rem;
+  }
+
+  .effect-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 0.88rem 0.95rem;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.58rem;
+    text-align: left;
+  }
+
+  .effect-card:hover {
+    background: var(--bg-card-hover);
+    border-color: #3f476a;
+    transform: translateY(-2px);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  }
+
+  .effect-card.active {
+    border-color: var(--accent-cyan);
+    background: #152438;
+    box-shadow: 0 0 16px rgba(0, 240, 255, 0.2);
+  }
+
+  .effect-name {
+    font-size: 0.93rem;
+    font-weight: 600;
+    color: var(--text-main);
+  }
+
+  .effect-desc {
+    font-size: 0.77rem;
+    color: var(--text-muted);
+    line-height: 1.32;
+  }
+
+  .effect-swatches {
+    display: flex;
+    gap: 5px;
+    margin-top: 4px;
+    align-items: center;
+  }
+
+  .swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+
+  footer {
+    margin-top: 2.5rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    border-top: 1px solid var(--border-color);
+    padding-top: 1.15rem;
+  }
+</style>
+</head>
+<body>
+
+<div class="container">
+  <header>
+    <div class="brand">
+      <h1>arcobocconotto</h1>
+      <span id="themeCountTag" class="brand-tag">Themes</span>
+      <span id="wsStatusPill" class="ws-pill">Live Link: Connecting</span>
+    </div>
+    <div style="display: flex; gap: 0.75rem; align-items: center;">
+      <button class="btn-tray muted" style="padding: 0.34rem 0.65rem; font-size: 0.76rem;" onclick="sendTestFlash()">Test Flash</button>
+      <a href="/logout" style="color: var(--text-muted); text-decoration: none; font-size: 0.84rem;">Sign out</a>
+    </div>
+  </header>
+
+  <div id="connBanner" class="conn-banner">
+    <span id="connBannerText">Daemon offline or unreachable on 127.0.0.1:8000. Reconnecting...</span>
+    <button class="btn-mini" onclick="refresh()">Retry Now</button>
+  </div>
+
+  <div class="status-bar">
+    <div class="status-info">
+      <div id="indicator" class="status-indicator"></div>
+      <div id="status" class="status-text">Keyboard Area: <strong>loading...</strong></div>
+    </div>
+    <div style="display: flex; gap: 0.55rem; align-items: center; flex-wrap: wrap;">
+      <button id="trayBtn" class="btn-tray" onclick="startTrayApp()" title="Start or restart the Desktop System Tray App">Launch Tray App</button>
+      <button id="blackoutBtn" class="btn-stop" onclick="toggleBlackout()" title="Toggle Blackout Mode">Turn Off Now (Blackout)</button>
+    </div>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>Keyboard Brightness, Dynamic Range &amp; Idle Sleep (Per-Key 048d:8910)</span>
+        <span id="kbdBrightBadge" class="game-badge playing">Range 65% - 100%</span>
+        <span id="kbdSleepBadge" class="game-badge">Sleep: 30s -> 10% (2.5s fade)</span>
+      </div>
+      <div style="display: flex; gap: 0.35rem; flex-wrap: wrap;">
+        <button class="btn-tray" style="padding: 0.32rem 0.6rem; font-size: 0.75rem;" onclick="setKbdPreset('max')">100% Lock</button>
+        <button class="btn-tray" style="padding: 0.32rem 0.6rem; font-size: 0.75rem;" onclick="setKbdPreset('high')">Vivid 80-100%</button>
+        <button class="btn-tray" style="padding: 0.32rem 0.6rem; font-size: 0.75rem;" onclick="setKbdPreset('vibrant')">Vibrant 65-100%</button>
+        <button class="btn-tray" style="padding: 0.32rem 0.6rem; font-size: 0.75rem;" onclick="setKbdPreset('dynamic')">Dynamic 35-100%</button>
+        <button class="btn-tray" style="padding: 0.32rem 0.6rem; font-size: 0.75rem;" onclick="setKbdPreset('reactive_dark')">Dark Base 0-100%</button>
+        <button class="btn-tray" style="padding: 0.32rem 0.6rem; font-size: 0.75rem;" onclick="setKbdPreset('dim')">Night 10-35%</button>
+      </div>
+    </div>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 0.75rem;">
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Minimum Floor % (Idle Keys)</div>
+          <span id="kbdMinLabel" class="game-platform">65%</span>
+        </div>
+        <input id="kbdMinSlider" type="range" min="0" max="100" step="5" value="65" style="width: 100%; accent-color: var(--accent-cyan); cursor: pointer;" oninput="onKbdSliderInput()" onchange="pushKbdSliders()">
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Maximum Ceiling % (Active Peak)</div>
+          <span id="kbdMaxLabel" class="game-platform">100%</span>
+        </div>
+        <input id="kbdMaxSlider" type="range" min="0" max="100" step="5" value="100" style="width: 100%; accent-color: var(--accent-purple); cursor: pointer;" oninput="onKbdSliderInput()" onchange="pushKbdSliders()">
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Idle Sleep Dimming</div>
+          <button id="kbdSleepToggleBtn" class="btn-mini" onclick="toggleKbdSleep()">Sleep: ON</button>
+        </div>
+        <div style="display: flex; align-items: center; gap: 0.5rem;">
+          <span style="font-size: 0.73rem; color: var(--text-muted); min-width: 52px;">Dim %:</span>
+          <input id="kbdSleepDimSlider" type="range" min="0" max="50" step="5" value="10" style="flex:1; accent-color: var(--success); cursor: pointer;" oninput="onKbdSleepPreview()" onchange="pushKbdSleepSettings()">
+          <span id="kbdSleepDimLabel" class="game-platform">10%</span>
+        </div>
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Sleep Timeout &amp; Smooth Fade</div>
+          <span id="kbdSleepTimeLabel" class="game-platform">30s / 2.5s</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem;">
+          <select id="kbdSleepTimeoutSelect" class="game-select" onchange="pushKbdSleepSettings()">
+            <option value="15">15s Idle</option>
+            <option value="30" selected>30s Idle</option>
+            <option value="60">60s Idle</option>
+            <option value="120">2m Idle</option>
+            <option value="300">5m Idle</option>
+          </select>
+          <select id="kbdSleepFadeSelect" class="game-select" onchange="pushKbdSleepSettings()">
+            <option value="800">0.8s Fade</option>
+            <option value="1500">1.5s Fade</option>
+            <option value="2500" selected>2.5s Smooth</option>
+            <option value="4000">4.0s Silk</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>Rear Exhaust Port LED Strips (Dual Back Vents - Independent Control)</span>
+        <span id="exhaustBadge" class="game-badge playing">Loading CPU/GPU Thermals...</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <div id="exhaustSwatch" style="width: 18px; height: 18px; border-radius: 50%; background: #00e5ff; box-shadow: 0 0 10px #00e5ff; border: 1px solid rgba(255,255,255,0.4); transition: background 0.35s linear, box-shadow 0.35s linear;"></div>
+        <span id="exhaustColorLabel" style="font-size: 0.8rem; font-weight: 600; color: var(--text-main);">Cyan (75%)</span>
+      </div>
+    </div>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.75rem;">
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Exhaust Port Assignment</div>
+          <span class="game-platform">048d:8911</span>
+        </div>
+        <select id="exhaustModeSelect" class="game-select" onchange="updateExhaustSettings()">
+          <option value="temp_cpu">Thermal: CPU Package Temp</option>
+          <option value="temp_mean">Thermal: Mean CPU + GPU Temp</option>
+          <option value="temp_gpu">Thermal: NVIDIA RTX 5090 GPU Temp</option>
+          <option value="temp_max">Thermal: Max Component Temp</option>
+          <option value="exhaust_afterburner">Jet Afterburner (Thermal + Load)</option>
+          <option value="exhaust_scanner">Exhaust Port Scanner (L/R Sweep)</option>
+          <option value="exhaust_wave">Addressable Rainbow Wave</option>
+          <option value="exhaust_breathe">Smooth Breathing Pulse</option>
+          <option value="exhaust_cycle">Spectrum Color Cycle</option>
+          <option value="static">Granular Static Color</option>
+          <option value="sync_keyboard">Mirror Keyboard Top Edge</option>
+          <option value="off">Off (Rear Exhaust Off)</option>
+        </select>
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Granular Strip Color</div>
+          <span class="game-platform">Palette</span>
+        </div>
+        <select id="exhaustColorSelect" class="game-select" onchange="updateExhaustColor()">
+          <option value="thermal">Auto Thermal Gradient</option>
+          <option value="red">Red (#FF0000)</option>
+          <option value="orange">Orange (#FF6E00)</option>
+          <option value="amber">Amber (#FFA000)</option>
+          <option value="yellow">Yellow (#FFF000)</option>
+          <option value="lime">Lime (#8CFF00)</option>
+          <option value="green">Green (#00FF00)</option>
+          <option value="cyan">Cyan (#00F0FF)</option>
+          <option value="blue">Blue (#0028FF)</option>
+          <option value="purple">Purple (#9B00FF)</option>
+          <option value="pink">Pink (#FF289D)</option>
+          <option value="white">White (#FFFFFF)</option>
+        </select>
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Brightness &amp; Speed</div>
+          <span class="game-platform">Hardware</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem;">
+          <select id="exhaustBrightSelect" class="game-select" onchange="updateExhaustSettings()">
+            <option value="2">25% Subtle</option>
+            <option value="3">50% Balanced</option>
+            <option value="4" selected>75% Vivid</option>
+            <option value="5">100% Max</option>
+          </select>
+          <select id="exhaustSpeedSelect" class="game-select" onchange="updateExhaustSettings()">
+            <option value="1">Slow (1)</option>
+            <option value="2" selected>Med (2)</option>
+            <option value="3">Fast (3)</option>
+            <option value="4">Turbo (4)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>8BitDo Ultimate 2 Controller &amp; Fire Ring</span>
+        <span id="ctlConnBadge" class="game-badge">Checking controller...</span>
+        <span id="ctlInputBadge" class="game-badge">Idle</span>
+      </div>
+      <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
+        <button id="ctlWakeBtn" class="btn-tray" style="padding:0.34rem 0.65rem;font-size:0.76rem;" onclick="toggleCtlWake()">Wake Rig: ON</button>
+        <button id="ctlExhaustBtn" class="btn-tray" style="padding:0.34rem 0.65rem;font-size:0.76rem;" onclick="toggleCtlExhaustBoost()">Trigger Boost: ON</button>
+        <button class="btn-tray" style="padding:0.34rem 0.65rem;font-size:0.76rem;" onclick="fireControllerTestWave()">Test Wave</button>
+      </div>
+    </div>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.75rem;">
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Controller Influence Mode</div>
+          <span class="game-platform" id="ctlPIDBadge">2DC8</span>
+        </div>
+        <select id="ctlInfluenceSelect" class="game-select" onchange="updateControllerSettings({influence_mode: this.value})">
+          <option value="overlay">Ephemeral Kinetic Waves Overlay</option>
+          <option value="dedicated">Dedicated Controller HUD Effect</option>
+          <option value="wake_only">Wake on Input Only</option>
+          <option value="off">Off</option>
+        </select>
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Fire Ring LED Mode</div>
+          <span class="game-platform" id="ctlRingColorHex">Sync Rig</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem;">
+          <select id="ctlLedModeSelect" class="game-select" onchange="updateControllerSettings({led_mode: this.value})">
+            <option value="sync_rig">Sync with Rig Palette</option>
+            <option value="fire_ring">Hardware Fire Ring</option>
+            <option value="tracing">Hardware Tracing</option>
+            <option value="ring">Solid Custom Ring</option>
+            <option value="off">Ring Off</option>
+          </select>
+          <select id="ctlLedColorSelect" class="game-select" onchange="updateControllerSettings({led_color_name: this.value})">
+            <option value="rig">Rig Auto</option>
+            <option value="cyan">Cyan</option>
+            <option value="purple">Purple</option>
+            <option value="pink">Pink</option>
+            <option value="red">Red</option>
+            <option value="orange">Orange</option>
+            <option value="green">Green</option>
+            <option value="blue">Blue</option>
+            <option value="white">White</option>
+          </select>
+        </div>
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Wave Influence Intensity</div>
+          <span id="ctlPctLabel" class="game-platform">85%</span>
+        </div>
+        <input id="ctlPctSlider" type="range" min="25" max="100" step="5" value="85" style="width: 100%; accent-color: var(--accent-cyan); cursor: pointer;" oninput="onCtlPctPreview()" onchange="pushCtlPct()">
+      </div>
+    </div>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>Music &amp; Cross-Device Spotify Sync</span>
+        <span id="musicTrackBadge" class="game-badge">Idle - Waiting for audio or Spotify</span>
+        <span id="musicBackendBadge" class="game-badge">Source: Auto</span>
+      </div>
+      <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
+        <button id="musicAutoBtn" class="btn-tray" onclick="toggleMusicAuto()">Auto-Music: ON</button>
+        <button id="musicAutoGainBtn" class="btn-tray" onclick="toggleMusicAutoGain()">Auto-Gain: ON</button>
+        <button class="btn-tray" onclick="startSelectedMusicVisualizer()">Launch Visualizer</button>
+      </div>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; margin-bottom: 0.75rem;">
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Audio Listen Source</div>
+          <span class="game-platform" id="musicDeviceName">Default</span>
+        </div>
+        <select id="musicSourceSelect" class="game-select" onchange="updateMusicSettings({capture_source: this.value})">
+          <option value="auto">Auto (PC Loopback + Spotify Connect BPM)</option>
+          <option value="loopback">PC Output Loopback Only (WASAPI)</option>
+          <option value="room_mic">Room Mic (External Speaker / Soundbar)</option>
+          <option value="line_in">Line-In / AUX Capture</option>
+          <option value="spotify_connect">Spotify Connect BPM Clock (Silent)</option>
+        </select>
+        <div style="display:flex; gap: 0.5rem; margin-top: 0.25rem; align-items: center;">
+          <span style="font-size: 0.72rem; color: var(--text-muted); min-width: 72px;">Trigger Mode:</span>
+          <select id="musicTriggerSelect" class="game-select" onchange="updateMusicSettings({trigger_mode: this.value})">
+            <option value="play">Only When Playing</option>
+            <option value="open">Whenever Spotify Open</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Visualizer Theme &amp; Capture Endpoint</div>
+          <span class="game-platform" id="musicBPMBadge">BPM: --</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-direction: column;">
+          <select id="musicThemeSelect" class="game-select" onchange="updateMusicSettings({selected_theme: this.value})">
+            <option value="music_spectrum">Audio Spectrum Bars (55Hz FFT)</option>
+            <option value="music_waterfall">Spectral Audio Waterfall (20-Band Cascade)</option>
+            <option value="music_bass_pulse">Bass Drop Shockwave</option>
+            <option value="music_neon_equalizer">Neon Club Equalizer</option>
+            <option value="music_vu_meter">Studio Mastering VU Meter</option>
+            <option value="music_concert_rhythm">Live Concert Lightshow</option>
+            <option value="music_synthwave_audio">Outrun Retrowave Sync</option>
+            <option value="music_subwoofer_heat">Subwoofer Thermal Slam</option>
+            <option value="music_frequency_rain">Harmonic Beat Rain</option>
+            <option value="music_ambient_swell">Ambient Velvet Swell</option>
+            <option value="music_strobe_rave">Festival Rave Strobe</option>
+            <option value="album_art_ambient">Spotify Album Art Ambient</option>
+          </select>
+          <select id="musicEndpointSelect" class="game-select" onchange="updateMusicSettings({preferred_device_name: this.value})">
+            <option value="">System Default Endpoint</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Gain &amp; Beat Reactivity</div>
+          <span class="game-platform" id="musicSensLabel">1.25x / 1.35x</span>
+        </div>
+        <div style="display:flex; align-items:center; gap: 0.45rem;">
+          <span style="font-size:0.7rem;color:var(--text-muted);min-width:44px;">Gain</span>
+          <input id="musicSensSlider" type="range" min="0.4" max="2.5" step="0.05" value="1.25" style="flex: 1; accent-color: var(--accent-cyan); cursor: pointer;" oninput="onMusicSliderPreview()" onchange="pushMusicSliders()">
+        </div>
+        <div style="display:flex; align-items:center; gap: 0.45rem;">
+          <span style="font-size:0.7rem;color:var(--text-muted);min-width:44px;">Punch</span>
+          <input id="musicBeatSlider" type="range" min="0.5" max="2.5" step="0.05" value="1.35" style="flex: 1; accent-color: var(--accent-purple); cursor: pointer;" oninput="onMusicSliderPreview()" onchange="pushMusicSliders()">
+        </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; margin-top: 0.35rem; gap: 0.5rem;">
+          <img id="musicArtThumb" src="" alt="" style="display:none;width:24px;height:24px;border-radius:4px;object-fit:cover;border:1px solid rgba(255,255,255,0.2);">
+          <div id="musicSpectrumBars" style="display:flex; align-items:flex-end; gap:2px; height:24px; flex:1;">
+            <div class="ms-bar" style="flex:1;height:15%;background:var(--accent-cyan);border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:var(--accent-cyan);border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:var(--accent-cyan);border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#2cd9ff;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#4bc2ff;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#66aaff;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#7c8cff;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#8e6eff;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:var(--accent-purple);border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:var(--accent-purple);border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#b845eb;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#d33bd6;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#eb34bc;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ff2e93;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ff2e93;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ff4e6a;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ff7446;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ff9f26;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ffc812;border-radius:2px;"></div>
+            <div class="ms-bar" style="flex:1;height:15%;background:#ffe600;border-radius:2px;"></div>
+          </div>
+          <div id="musicArtSwatches" style="display:flex; gap:4px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <details style="margin-top: 0.25rem;">
+      <summary style="cursor: pointer; font-size: 0.76rem; color: var(--text-muted);">Optional Spotify Web API OAuth (track external devices even when Windows Spotify app is closed)</summary>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.5rem; margin-top: 0.5rem;">
+        <input id="spClientId" class="search-box" style="padding:0.38rem 0.6rem;font-size:0.78rem;" placeholder="Spotify Client ID">
+        <input id="spClientSecret" type="password" class="search-box" style="padding:0.38rem 0.6rem;font-size:0.78rem;" placeholder="Spotify Client Secret">
+        <input id="spRefreshToken" type="password" class="search-box" style="padding:0.38rem 0.6rem;font-size:0.78rem;" placeholder="Spotify Refresh Token">
+        <button class="btn-tray" onclick="saveSpotifyOAuth()">Save Spotify API Creds</button>
+      </div>
+    </details>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>Per-Game, App &amp; Emulator Bespoke Themes</span>
+        <span id="activeGameBadge" class="game-badge">Idle - Monitoring Games, ES-DE/RetroArch &amp; Foreground Apps</span>
+        <span id="ctxStatsBadge" class="game-badge">Loading library...</span>
+      </div>
+      <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
+        <button id="gameAutoBtn" class="btn-tray" onclick="toggleGameAuto()">Auto-Games: ON</button>
+        <button id="appStyleBtn" class="btn-tray" onclick="cycleAppSwitchStyle()">Auto-Apps: Waves</button>
+        <button class="btn-tray" onclick="scanGameLibraries()">Rescan All</button>
+      </div>
+    </div>
+
+    <div class="ctx-filters">
+      <input type="text" id="ctxSearchBox" class="search-box" style="min-width: 210px; padding: 0.42rem 0.75rem; font-size: 0.82rem;" placeholder="Search every game, app, emulator, or ES-DE/RetroArch ROM..." oninput="onCtxFilterChange()">
+      <select id="ctxCategorySelect" class="game-select" style="width: auto; min-width: 175px;" onchange="onCtxFilterChange()">
+        <option value="All">All Categories</option>
+      </select>
+      <select id="romSystemSelect" class="game-select" style="width: auto; min-width: 175px; display: none;" onchange="loadROMCatalog()">
+        <option value="all">All Console Systems</option>
+      </select>
+    </div>
+
+    <div class="cat-pills" id="ctxTabPills" style="margin-bottom: 0.75rem;">
+      <button class="cat-btn active" data-tab="all" onclick="setCtxTab('all')">All Apps &amp; Games</button>
+      <button class="cat-btn" data-tab="installed" onclick="setCtxTab('installed')">Installed Now</button>
+      <button class="cat-btn" data-tab="game" onclick="setCtxTab('game')">PC &amp; Launcher Games</button>
+      <button class="cat-btn" data-tab="app" onclick="setCtxTab('app')">Desktop Apps</button>
+      <button class="cat-btn" data-tab="emulator" onclick="setCtxTab('emulator')">Emulators &amp; Consoles</button>
+      <button class="cat-btn" data-tab="roms" onclick="setCtxTab('roms')">ES-DE / RetroArch ROMs</button>
+      <button class="cat-btn" data-tab="universal" onclick="setCtxTab('universal')">Universal Catalog</button>
+    </div>
+
+    <div id="gameList" class="game-list"></div>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>Weather &amp; Hardware Fleet Diagnostics</span>
+        <span id="weatherBadge" class="game-badge">Weather loading...</span>
+        <span id="alertsBadge" class="game-badge">No Active Alerts</span>
+      </div>
+      <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
+        <span id="copilotBadge" class="game-badge">Copilot PTT: Idle</span>
+        <button id="clearAlertsBtn" class="btn-tray muted" style="display:none;padding:0.32rem 0.65rem;font-size:0.75rem;" onclick="clearWeatherAlerts()">Clear Alerts</button>
+      </div>
+    </div>
+    <div id="fleetZonesBox" class="zone-pills"></div>
+  </div>
+
+  <div class="controls-bar">
+    <input type="text" id="searchBox" class="search-box" placeholder="Search lighting themes, weather, music, games..." oninput="onSearchChange()">
+  </div>
+
+  <div class="cat-pills" id="catPills"></div>
+
+  <div id="sections"></div>
+
+  <footer>
+    <span>arcobocconotto</span>
+    <span id="footerStats">Multi-Device RGB Fleet</span>
+  </footer>
+</div>
+
+<div id="toastBar" class="toast-bar"></div>
+
+<script>
+let currentRunning = null;
+let allThemesData = [];
+let activeCategory = 'All';
+let searchQuery = '';
+let gameAutoEnabled = true;
+let appSwitchStyle = 'waves';
+let gameProfilesData = [];
+let ctxStatsData = {};
+let ctxActiveTab = 'all';
+let romSystemsData = [];
+let romSearchTimer = null;
+let musicAutoEnabled = true;
+let musicAutoGainEnabled = true;
+let kbdSleepEnabled = true;
+let ctlWakeOnInput = true;
+let ctlExhaustBoost = true;
+let toastTimer = null;
+let wsConn = null;
+let wsRetryMs = 1000;
+
+function esc(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(msg, isErr = false) {
+  const bar = document.getElementById('toastBar');
+  if (!bar) return;
+  bar.textContent = msg;
+  bar.classList.toggle('err', !!isErr);
+  bar.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => bar.classList.remove('show'), 3200);
+}
+
+function setDaemonOffline(offline, reason) {
+  const b = document.getElementById('connBanner');
+  const txt = document.getElementById('connBannerText');
+  if (!b) return;
+  if (offline) {
+    if (txt && reason) txt.textContent = reason;
+    b.classList.add('show');
+  } else {
+    b.classList.remove('show');
+  }
+}
+
+async function api(path, opts = {}) {
+  let res;
+  try {
+    res = await fetch(path, { credentials: 'same-origin', ...opts });
+  } catch (err) {
+    setDaemonOffline(true, 'Daemon unreachable on 127.0.0.1:8000. Verify arcobocconotto service is running.');
+    throw err;
+  }
+  if (res.status === 401) {
+    window.location.href = '/login';
+    throw new Error('Unauthorized - redirecting to login');
+  }
+  setDaemonOffline(false);
+  return res;
+}
+
+async function apiJSON(path, opts = {}) {
+  const res = await api(path, opts);
+  const text = await res.text();
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch (e) {
+    parsed = { error: text || ('HTTP ' + res.status) };
+  }
+  if (!res.ok) {
+    const errMsg = (parsed && parsed.error) ? parsed.error : ('Request failed: HTTP ' + res.status);
+    showToast(errMsg, true);
+    throw new Error(errMsg);
+  }
+  return parsed;
+}
+
+function connectWebSocket() {
+  const pill = document.getElementById('wsStatusPill');
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  try {
+    wsConn = new WebSocket(proto + location.host + '/ws');
+  } catch (e) {
+    return;
+  }
+  wsConn.onopen = () => {
+    wsRetryMs = 1000;
+    if (pill) {
+      pill.textContent = 'Live Link: Connected';
+      pill.className = 'ws-pill live';
+    }
+  };
+  wsConn.onclose = () => {
+    if (pill) {
+      pill.textContent = 'Live Link: Reconnecting';
+      pill.className = 'ws-pill err';
+    }
+    setTimeout(connectWebSocket, wsRetryMs);
+    wsRetryMs = Math.min(10000, wsRetryMs * 1.5);
+  };
+  wsConn.onerror = () => {
+    if (wsConn) wsConn.close();
+  };
+  wsConn.onmessage = (evt) => {
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === 'audio_spectrum' && msg.payload) {
+        updateSpectrumBars(msg.payload.bands20 || msg.payload.bands);
+      } else if (msg.type === 'status_change' || msg.type === 'track_changed' || msg.type === 'weather_update' || msg.type === 'weather_alert') {
+        refresh();
+      }
+    } catch (_) {}
+  };
+}
+
+function updateSpectrumBars(bands) {
+  if (!Array.isArray(bands) || bands.length === 0) return;
+  const bars = document.querySelectorAll('#musicSpectrumBars .ms-bar');
+  const maxSrc = Math.max(1, bands.length - 1);
+  const maxDst = Math.max(1, bars.length - 1);
+  bars.forEach((el, idx) => {
+    let raw = 0;
+    if (bands.length === bars.length) {
+      raw = bands[idx] || 0;
+    } else {
+      const pos = (idx / maxDst) * maxSrc;
+      const lo = Math.floor(pos);
+      const hi = Math.min(maxSrc, lo + 1);
+      const frac = pos - lo;
+      raw = (bands[lo] || 0) * (1 - frac) + (bands[hi] || 0) * frac;
+    }
+    const v = Math.max(0.08, Math.min(1.0, raw));
+    el.style.height = Math.round(v * 100) + '%';
+  });
+}
+
+async function sendTestFlash() {
+  try {
+    await apiJSON('/api/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ color: '00F0FF', style: 'double_strobe', zones: ['all'], duration_ms: 900 })
+    });
+    showToast('Triggered multi-zone flash test');
+  } catch (_) {}
+}
+
+async function startTrayApp() {
+  const btn = document.getElementById('trayBtn');
+  const prev = btn.textContent;
+  btn.textContent = 'Starting Tray...';
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/tray/start', { method: 'POST' });
+    showToast(res.message || 'Tray launch requested');
+    setTimeout(refresh, 750);
+  } catch (_) {
+    btn.textContent = prev;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleGameAuto() {
+  try {
+    gameAutoEnabled = !gameAutoEnabled;
+    await apiJSON('/api/games/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_game_mode: gameAutoEnabled })
+    });
+    await loadGames();
+  } catch (_) {}
+}
+
+async function cycleAppSwitchStyle() {
+  try {
+    const order = ['waves', 'full', 'off'];
+    const next = order[(order.indexOf(appSwitchStyle) + 1) % order.length];
+    appSwitchStyle = next;
+    await apiJSON('/api/games/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app_switch_style: next, auto_app_mode: next !== 'off' })
+    });
+    await loadGames();
+  } catch (_) {}
+}
+
+async function scanGameLibraries() {
+  const badge = document.getElementById('ctxStatsBadge');
+  if (badge) badge.textContent = 'Scanning Steam, EA, Epic, Start Menu, ES-DE & RetroArch...';
+  try {
+    await apiJSON('/api/games/scan', { method: 'POST' });
+    await loadGames();
+    showToast('Library scan completed');
+  } catch (_) {}
+}
+
+async function previewContextTheme(idOrName, forceGen = true) {
+  try {
+    await apiJSON('/api/games/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: idOrName, name: idOrName, force_generative: forceGen })
+    });
+    await Promise.all([loadGames(), refresh()]);
+  } catch (_) {}
+}
+
+async function updateGameProfileEffect(gameId, newEffect) {
+  try {
+    await apiJSON('/api/games/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: gameId, effect: newEffect, enabled: true })
+    });
+    await loadGames();
+    refresh();
+  } catch (_) {}
+}
+
+function setCtxTab(tab) {
+  ctxActiveTab = tab;
+  document.querySelectorAll('#ctxTabPills .cat-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  });
+  const sysSel = document.getElementById('romSystemSelect');
+  if (sysSel) {
+    sysSel.style.display = (tab === 'roms') ? 'inline-block' : 'none';
+  }
+  if (tab === 'roms') {
+    loadROMCatalog();
+  } else {
+    renderContextProfiles();
+  }
+}
+
+function onCtxFilterChange() {
+  if (ctxActiveTab === 'roms') {
+    clearTimeout(romSearchTimer);
+    romSearchTimer = setTimeout(loadROMCatalog, 160);
+  } else {
+    renderContextProfiles();
+  }
+}
+
+function renderProfileCard(container, item, isROM = false) {
+  const row = document.createElement('div');
+  row.className = 'game-row';
+  const gt = item.generative_theme || {};
+  const hexes = Array.isArray(gt.ambient_hex) ? gt.ambient_hex : [];
+  const swatches = hexes.map(h => `<div class="swatch" style="background:${esc(h)};" title="${esc(h)}"></div>`).join('');
+
+  const kind = isROM ? 'game' : (item.kind || 'game');
+  const kindLabel = isROM ? 'ROM' : (kind === 'app' ? 'APP' : (kind === 'emulator' ? 'EMU' : 'GAME'));
+  const plat = isROM ? (item.system || 'rom') : (item.platform || item.source || 'PC');
+  const instPill = (item.installed || isROM) ? '<span class="kind-pill inst">Installed</span>' : '';
+  const romCountBadge = (!isROM && item.rom_count > 0) ? `<span class="game-platform">${esc(item.rom_count)} ROMs</span>` : '';
+
+  row.innerHTML = `
+    <div class="game-row-top">
+      <div class="game-title" title="${esc(item.id || '')} | ${esc(item.category || '')}">${esc(item.name)}</div>
+      <div style="display:flex; gap:0.25rem; align-items:center;">
+        ${instPill}
+        <span class="kind-pill ${esc(kind)}">${esc(kindLabel)}</span>
+        ${romCountBadge}
+        <span class="game-platform">${esc(plat)}</span>
+      </div>
+    </div>
+    <div class="game-arch">
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(gt.key_profile || '')} / ${esc(gt.motion_hint || '')}">${esc(gt.archetype || 'Bespoke Kinetic Wave')}</span>
+      <div class="effect-swatches" style="margin-top:0;">${swatches}</div>
+    </div>
+  `;
+
+  const ctrlRow = document.createElement('div');
+  ctrlRow.className = 'game-controls-row';
+
+  if (isROM) {
+    const lbl = document.createElement('span');
+    lbl.style.cssText = 'font-size:0.72rem; color:var(--text-muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+    lbl.textContent = item.system_name || plat;
+    const btn = document.createElement('button');
+    btn.className = 'btn-mini';
+    btn.textContent = 'Preview Live';
+    btn.addEventListener('click', () => previewContextTheme(item.name, true));
+    ctrlRow.appendChild(lbl);
+    ctrlRow.appendChild(btn);
+  } else {
+    const sel = document.createElement('select');
+    sel.className = 'game-select';
+    sel.style.flex = '1';
+    for (const th of allThemesData) {
+      const opt = document.createElement('option');
+      opt.value = th.id;
+      opt.textContent = th.name;
+      if (th.id === item.effect) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    if (!allThemesData.some(t => t.id === item.effect)) {
+      const opt = document.createElement('option');
+      opt.value = item.effect || 'game_generative';
+      opt.textContent = item.effect || 'game_generative';
+      opt.selected = true;
+      sel.insertBefore(opt, sel.firstChild);
+    }
+    sel.addEventListener('change', () => updateGameProfileEffect(item.id, sel.value));
+
+    const btn = document.createElement('button');
+    btn.className = 'btn-mini';
+    btn.textContent = 'Preview';
+    btn.title = 'Activate this bespoke theme & wave profile right now';
+    btn.addEventListener('click', () => previewContextTheme(item.id, false));
+
+    ctrlRow.appendChild(sel);
+    ctrlRow.appendChild(btn);
+  }
+
+  row.appendChild(ctrlRow);
+  container.appendChild(row);
+}
+
+function renderContextProfiles() {
+  const container = document.getElementById('gameList');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const q = (document.getElementById('ctxSearchBox')?.value || '').toLowerCase().trim();
+  const cat = (document.getElementById('ctxCategorySelect')?.value || 'All');
+
+  const filtered = gameProfilesData.filter(p => {
+    if (ctxActiveTab === 'installed' && !p.installed) return false;
+    if (ctxActiveTab === 'universal' && p.installed) return false;
+    if ((ctxActiveTab === 'game' || ctxActiveTab === 'app' || ctxActiveTab === 'emulator') && p.kind !== ctxActiveTab) return false;
+    if (cat !== 'All' && p.category !== cat) return false;
+    if (q) {
+      const hay = `${p.name} ${p.id} ${p.platform} ${p.category} ${p.source || ''} ${(p.generative_theme && p.generative_theme.archetype) || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    container.innerHTML = '<div style="grid-column:1/-1; text-align:center; color:var(--text-muted); padding:1.5rem;">No matching games or apps found. Try clearing filters or switch to ES-DE / RetroArch ROMs.</div>';
+    return;
+  }
+  const maxShow = 180;
+  for (const prof of filtered.slice(0, maxShow)) {
+    renderProfileCard(container, prof, false);
+  }
+  if (filtered.length > maxShow) {
+    const note = document.createElement('div');
+    note.style.cssText = 'grid-column:1/-1; text-align:center; color:var(--text-muted); font-size:0.78rem; padding:0.4rem;';
+    note.textContent = `Showing ${maxShow} of ${filtered.length} matching profiles - use Search or Category filter to narrow further.`;
+    container.appendChild(note);
+  }
+}
+
+async function loadROMCatalog() {
+  const container = document.getElementById('gameList');
+  if (!container) return;
+  const sys = document.getElementById('romSystemSelect')?.value || 'all';
+  const q = document.getElementById('ctxSearchBox')?.value || '';
+  try {
+    const data = await apiJSON(`/api/roms?system=${encodeURIComponent(sys)}&q=${encodeURIComponent(q)}&limit=100`);
+    romSystemsData = data.systems || [];
+    const sysSel = document.getElementById('romSystemSelect');
+    if (sysSel && sysSel.options.length <= 1 && romSystemsData.length > 0) {
+      for (const s of romSystemsData) {
+        const opt = document.createElement('option');
+        opt.value = s.system;
+        opt.textContent = `${s.system_name} (${s.count})`;
+        sysSel.appendChild(opt);
+      }
+    }
+    container.innerHTML = '';
+    const roms = data.roms || [];
+    if (roms.length === 0) {
+      container.innerHTML = '<div style="grid-column:1/-1; text-align:center; color:var(--text-muted); padding:1.5rem;">No matching ROMs in ES-DE / RetroArch index.</div>';
+      return;
+    }
+    for (const r of roms) {
+      renderProfileCard(container, r, true);
+    }
+    const footer = document.createElement('div');
+    footer.style.cssText = 'grid-column:1/-1; text-align:center; color:var(--text-muted); font-size:0.78rem; padding:0.4rem;';
+    footer.textContent = `Showing ${roms.length} of ${data.total} indexed ES-DE / RetroArch games across ${romSystemsData.length} console systems.`;
+    container.appendChild(footer);
+  } catch (e) {
+    console.error('Load ROM catalog error:', e);
+  }
+}
+
+async function loadGames() {
+  try {
+    const data = await apiJSON('/api/games');
+    gameAutoEnabled = !!data.auto_game_mode;
+    appSwitchStyle = data.app_switch_style || 'waves';
+    gameProfilesData = data.profiles || [];
+    ctxStatsData = data.stats || {};
+
+    const autoBtn = document.getElementById('gameAutoBtn');
+    if (autoBtn) {
+      autoBtn.textContent = `Auto-Games: ${gameAutoEnabled ? 'ON' : 'OFF'}`;
+    }
+    const styleBtn = document.getElementById('appStyleBtn');
+    if (styleBtn) {
+      const lblMap = { waves: 'Auto-Apps: Waves Only', full: 'Auto-Apps: Full Switch', off: 'Auto-Apps: OFF' };
+      styleBtn.textContent = lblMap[appSwitchStyle] || 'Auto-Apps: Waves Only';
+    }
+    const statsBadge = document.getElementById('ctxStatsBadge');
+    if (statsBadge && ctxStatsData.total_profiles) {
+      const romStr = ctxStatsData.total_roms ? ` | ${ctxStatsData.total_roms.toLocaleString()} ROMs` : '';
+      statsBadge.textContent = `${ctxStatsData.installed_profiles} Installed / ${ctxStatsData.total_profiles} Total Profiles${romStr}`;
+    }
+
+    const catSel = document.getElementById('ctxCategorySelect');
+    if (catSel && catSel.options.length <= 1) {
+      const cats = Array.from(new Set(gameProfilesData.map(p => p.category).filter(Boolean))).sort();
+      for (const c of cats) {
+        const opt = document.createElement('option');
+        opt.value = c;
+        opt.textContent = c;
+        catSel.appendChild(opt);
+      }
+    }
+
+    const badge = document.getElementById('activeGameBadge');
+    if (badge) {
+      const act = data.active || {};
+      const th = act.generative_theme || {};
+      if (act.running) {
+        badge.className = 'game-badge playing';
+        const emuTag = act.emulator_name ? ` [${act.emulator_name}]` : '';
+        badge.textContent = `Game: ${act.game_name} (${act.platform})${emuTag} -> ${th.archetype || act.active_effect}`;
+      } else if (act.app_running) {
+        badge.className = 'game-badge playing';
+        badge.textContent = `App Focus: ${act.app_name} [${act.app_category || 'App'}] -> ${th.archetype || act.app_effect}`;
+      } else {
+        badge.className = 'game-badge';
+        badge.textContent = 'Idle - Monitoring Games, ES-DE/RetroArch & Foreground Apps';
+      }
+    }
+
+    if (ctxActiveTab !== 'roms') {
+      renderContextProfiles();
+    }
+  } catch (e) {
+    console.error('Load games error:', e);
+  }
+}
+
+async function updateExhaustSettings() {
+  const mode = document.getElementById('exhaustModeSelect').value;
+  const colorName = document.getElementById('exhaustColorSelect').value;
+  const brightness = parseInt(document.getElementById('exhaustBrightSelect').value, 10);
+  const speed = parseInt(document.getElementById('exhaustSpeedSelect').value, 10);
+  try {
+    const st = await apiJSON('/api/exhaust', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, color_name: colorName, brightness, speed })
+    });
+    renderExhaustUI(st);
+  } catch (_) {}
+}
+
+async function updateExhaustColor() {
+  const colorName = document.getElementById('exhaustColorSelect').value;
+  let mode = document.getElementById('exhaustModeSelect').value;
+  if (colorName !== 'thermal' && (mode.startsWith('temp_') || mode === 'off')) {
+    mode = 'static';
+    document.getElementById('exhaustModeSelect').value = mode;
+  }
+  await updateExhaustSettings();
+}
+
+function renderExhaustUI(ex) {
+  if (!ex) return;
+  const badge = document.getElementById('exhaustBadge');
+  if (badge) {
+    const mode = (ex.config && ex.config.mode) ? ex.config.mode : 'temp_cpu';
+    if (mode === 'temp_cpu') {
+      badge.textContent = `CPU ${ex.cpu_temp_c.toFixed(1)}C (GPU ${ex.gpu_temp_c.toFixed(0)}C | Mean ${ex.mean_temp_c.toFixed(1)}C)`;
+    } else if (mode === 'temp_gpu') {
+      badge.textContent = `GPU ${ex.gpu_temp_c.toFixed(1)}C (CPU ${ex.cpu_temp_c.toFixed(0)}C | Mean ${ex.mean_temp_c.toFixed(1)}C)`;
+    } else {
+      badge.textContent = `Mean ${ex.mean_temp_c.toFixed(1)}C (CPU ${ex.cpu_temp_c.toFixed(1)}C / GPU ${ex.gpu_temp_c.toFixed(1)}C)`;
+    }
+  }
+  const swatch = document.getElementById('exhaustSwatch');
+  if (swatch && ex.active_color_hex) {
+    swatch.style.background = ex.active_color_hex;
+    swatch.style.boxShadow = `0 0 10px ${ex.active_color_hex}`;
+  }
+  const lbl = document.getElementById('exhaustColorLabel');
+  if (lbl) {
+    lbl.textContent = `${ex.active_color_name || 'Cyan'} (${ex.active_brightness_pct || 75}%)`;
+  }
+  if (ex.config) {
+    const ms = document.getElementById('exhaustModeSelect');
+    if (ms && document.activeElement !== ms) ms.value = ex.config.mode;
+    const cs = document.getElementById('exhaustColorSelect');
+    if (cs && document.activeElement !== cs) cs.value = ex.config.color_name || 'thermal';
+    const bs = document.getElementById('exhaustBrightSelect');
+    if (bs && document.activeElement !== bs) bs.value = String(ex.config.brightness || 4);
+    const ss = document.getElementById('exhaustSpeedSelect');
+    if (ss && document.activeElement !== ss) ss.value = String(ex.config.speed || 2);
+  }
+}
+
+function onKbdSliderInput() {
+  const minEl = document.getElementById('kbdMinSlider');
+  const maxEl = document.getElementById('kbdMaxSlider');
+  let minV = parseInt(minEl.value, 10);
+  let maxV = parseInt(maxEl.value, 10);
+  if (minV > maxV) {
+    maxV = minV;
+    maxEl.value = String(maxV);
+  }
+  document.getElementById('kbdMinLabel').textContent = `${minV}%`;
+  document.getElementById('kbdMaxLabel').textContent = `${maxV}%`;
+  document.getElementById('kbdBrightBadge').textContent = `Range ${minV}% - ${maxV}%`;
+}
+
+async function pushKbdSliders() {
+  const minEl = document.getElementById('kbdMinSlider');
+  const maxEl = document.getElementById('kbdMaxSlider');
+  let minV = parseInt(minEl.value, 10);
+  let maxV = parseInt(maxEl.value, 10);
+  if (minV > maxV) maxV = minV;
+  try {
+    const cfg = await apiJSON('/api/brightness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ min_pct: minV, max_pct: maxV })
+    });
+    renderBrightnessUI(cfg);
+  } catch (_) {}
+}
+
+async function setKbdPreset(preset) {
+  try {
+    const cfg = await apiJSON('/api/brightness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset })
+    });
+    renderBrightnessUI(cfg);
+  } catch (_) {}
+}
+
+function onKbdSleepPreview() {
+  const dim = document.getElementById('kbdSleepDimSlider')?.value || '10';
+  const lbl = document.getElementById('kbdSleepDimLabel');
+  if (lbl) lbl.textContent = `${dim}%`;
+}
+
+async function toggleKbdSleep() {
+  try {
+    const cfg = await apiJSON('/api/brightness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sleep_enabled: !kbdSleepEnabled })
+    });
+    renderBrightnessUI(cfg);
+  } catch (_) {}
+}
+
+async function pushKbdSleepSettings() {
+  const dimPct = parseInt(document.getElementById('kbdSleepDimSlider')?.value || '10', 10);
+  const timeoutSec = parseInt(document.getElementById('kbdSleepTimeoutSelect')?.value || '30', 10);
+  const fadeMs = parseInt(document.getElementById('kbdSleepFadeSelect')?.value || '2500', 10);
+  try {
+    const cfg = await apiJSON('/api/brightness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sleep_dim_pct: dimPct, sleep_timeout_sec: timeoutSec, sleep_fade_ms: fadeMs })
+    });
+    renderBrightnessUI(cfg);
+  } catch (_) {}
+}
+
+function renderBrightnessUI(b) {
+  if (!b) return;
+  const minEl = document.getElementById('kbdMinSlider');
+  const maxEl = document.getElementById('kbdMaxSlider');
+  if (minEl && document.activeElement !== minEl) minEl.value = String(b.min_pct ?? 65);
+  if (maxEl && document.activeElement !== maxEl) maxEl.value = String(b.max_pct ?? 100);
+  const minLbl = document.getElementById('kbdMinLabel');
+  if (minLbl) minLbl.textContent = `${b.min_pct ?? 65}%`;
+  const maxLbl = document.getElementById('kbdMaxLabel');
+  if (maxLbl) maxLbl.textContent = `${b.max_pct ?? 100}%`;
+  const badge = document.getElementById('kbdBrightBadge');
+  if (badge) {
+    badge.textContent = `Range ${b.min_pct ?? 65}% - ${b.max_pct ?? 100}% (${(b.preset || 'custom').toUpperCase()})`;
+  }
+
+  kbdSleepEnabled = b.sleep_enabled !== false;
+  const sBtn = document.getElementById('kbdSleepToggleBtn');
+  if (sBtn) sBtn.textContent = `Sleep: ${kbdSleepEnabled ? 'ON' : 'OFF'}`;
+  const sDimEl = document.getElementById('kbdSleepDimSlider');
+  if (sDimEl && document.activeElement !== sDimEl) sDimEl.value = String(b.sleep_dim_pct ?? 10);
+  const sDimLbl = document.getElementById('kbdSleepDimLabel');
+  if (sDimLbl) sDimLbl.textContent = `${b.sleep_dim_pct ?? 10}%`;
+  const sToutEl = document.getElementById('kbdSleepTimeoutSelect');
+  if (sToutEl && document.activeElement !== sToutEl && b.sleep_timeout_sec) {
+    if ([...sToutEl.options].some(o => o.value === String(b.sleep_timeout_sec))) {
+      sToutEl.value = String(b.sleep_timeout_sec);
+    }
+  }
+  const sFadeEl = document.getElementById('kbdSleepFadeSelect');
+  if (sFadeEl && document.activeElement !== sFadeEl && b.sleep_fade_ms) {
+    if ([...sFadeEl.options].some(o => o.value === String(b.sleep_fade_ms))) {
+      sFadeEl.value = String(b.sleep_fade_ms);
+    }
+  }
+  const fadeSec = ((b.sleep_fade_ms ?? 2500) / 1000).toFixed(1);
+  const tLbl = document.getElementById('kbdSleepTimeLabel');
+  if (tLbl) tLbl.textContent = `${b.sleep_timeout_sec ?? 30}s / ${fadeSec}s`;
+  const sBadge = document.getElementById('kbdSleepBadge');
+  if (sBadge) {
+    if (!kbdSleepEnabled) {
+      sBadge.textContent = 'Sleep: Disabled';
+      sBadge.className = 'game-badge';
+    } else if (b.is_sleeping) {
+      sBadge.textContent = `Sleeping at ${b.sleep_dim_pct ?? 10}%`;
+      sBadge.className = 'game-badge warn';
+    } else {
+      sBadge.textContent = `Sleep: ${b.sleep_timeout_sec ?? 30}s -> ${b.sleep_dim_pct ?? 10}% (${fadeSec}s fade)`;
+      sBadge.className = 'game-badge';
+    }
+  }
+}
+
+function renderControllerUI(c) {
+  if (!c) return;
+  const cfg = c.config || {};
+  const badge = document.getElementById('ctlConnBadge');
+  if (badge) {
+    if (c.connected) {
+      badge.className = 'game-badge playing';
+      badge.textContent = `${c.device_name || '8BitDo Ultimate 2'} (${c.connection_type || 'Connected'})`;
+    } else {
+      badge.className = 'game-badge';
+      badge.textContent = 'Disconnected (Waiting for 8BitDo / XInput)';
+    }
+  }
+  const pidBadge = document.getElementById('ctlPIDBadge');
+  if (pidBadge) pidBadge.textContent = c.active_pid || '2DC8';
+  const hexBadge = document.getElementById('ctlRingColorHex');
+  if (hexBadge) hexBadge.textContent = c.active_led_color_hex || 'Sync Rig';
+
+  const inpBadge = document.getElementById('ctlInputBadge');
+  if (inpBadge) {
+    const inp = c.input || {};
+    if (inp.active) {
+      inpBadge.className = 'game-badge playing';
+      const btns = (inp.button_names && inp.button_names.length) ? inp.button_names.join('+') : 'Stick/Trigger';
+      inpBadge.textContent = `Live: ${btns}`;
+    } else {
+      inpBadge.className = 'game-badge';
+      inpBadge.textContent = 'Idle';
+    }
+  }
+
+  ctlWakeOnInput = cfg.wake_on_input !== false;
+  ctlExhaustBoost = cfg.exhaust_boost !== false;
+  const wBtn = document.getElementById('ctlWakeBtn');
+  if (wBtn) wBtn.textContent = `Wake Rig: ${ctlWakeOnInput ? 'ON' : 'OFF'}`;
+  const eBtn = document.getElementById('ctlExhaustBtn');
+  if (eBtn) eBtn.textContent = `Trigger Boost: ${ctlExhaustBoost ? 'ON' : 'OFF'}`;
+
+  const infSel = document.getElementById('ctlInfluenceSelect');
+  if (infSel && document.activeElement !== infSel && cfg.influence_mode) infSel.value = cfg.influence_mode;
+  const ledSel = document.getElementById('ctlLedModeSelect');
+  if (ledSel && document.activeElement !== ledSel && cfg.led_mode) ledSel.value = cfg.led_mode;
+  const colSel = document.getElementById('ctlLedColorSelect');
+  if (colSel && document.activeElement !== colSel && cfg.led_color_name) colSel.value = cfg.led_color_name;
+
+  const pctEl = document.getElementById('ctlPctSlider');
+  if (pctEl && document.activeElement !== pctEl && cfg.influence_pct) pctEl.value = String(cfg.influence_pct);
+  const pctLbl = document.getElementById('ctlPctLabel');
+  if (pctLbl && pctEl) pctLbl.textContent = `${pctEl.value}%`;
+}
+
+function onCtlPctPreview() {
+  const el = document.getElementById('ctlPctSlider');
+  const lbl = document.getElementById('ctlPctLabel');
+  if (el && lbl) lbl.textContent = `${el.value}%`;
+}
+
+async function pushCtlPct() {
+  const val = parseInt(document.getElementById('ctlPctSlider')?.value || '85', 10);
+  await updateControllerSettings({ influence_pct: val });
+}
+
+async function toggleCtlWake() {
+  await updateControllerSettings({ wake_on_input: !ctlWakeOnInput });
+}
+
+async function toggleCtlExhaustBoost() {
+  await updateControllerSettings({ exhaust_boost: !ctlExhaustBoost });
+}
+
+async function fireControllerTestWave() {
+  await updateControllerSettings({ fire_event: 'A,Y' });
+  showToast('Fired controller kinetic test waves');
+}
+
+async function updateControllerSettings(patch) {
+  try {
+    const st = await apiJSON('/api/controller', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    });
+    renderControllerUI(st);
+  } catch (_) {}
+}
+
+function renderWeatherAndFleetUI(data) {
+  const wBadge = document.getElementById('weatherBadge');
+  const aBadge = document.getElementById('alertsBadge');
+  const clrBtn = document.getElementById('clearAlertsBtn');
+  const copBadge = document.getElementById('copilotBadge');
+
+  const w = data.weather;
+  if (wBadge && w && w.current) {
+    const city = (w.location && w.location.city) ? w.location.city : 'Local';
+    const temp = (w.current.temperature_f !== undefined) ? `${w.current.temperature_f.toFixed(1)}F` : '--';
+    const cond = w.current.condition || 'Unknown';
+    const kp = (w.current.kp_index !== undefined) ? ` | Kp ${w.current.kp_index.toFixed(1)}` : '';
+    const sem = (w.semaphore && w.semaphore.symbol) ? ` | Sem: ${w.semaphore.symbol}` : '';
+    wBadge.textContent = `${city}: ${temp}, ${cond}${kp}${sem}`;
+    wBadge.className = 'game-badge playing';
+  }
+  const alerts = (w && Array.isArray(w.alerts)) ? w.alerts : [];
+  if (aBadge) {
+    if (alerts.length > 0) {
+      aBadge.textContent = `${alerts.length} Alert: ${alerts[0].event || alerts[0].severity}`;
+      aBadge.className = 'game-badge warn';
+      if (clrBtn) clrBtn.style.display = 'inline-block';
+    } else {
+      aBadge.textContent = 'No Active Alerts';
+      aBadge.className = 'game-badge';
+      if (clrBtn) clrBtn.style.display = 'none';
+    }
+  }
+  if (copBadge && data.copilot) {
+    const cp = data.copilot;
+    copBadge.textContent = cp.held ? `Copilot PTT: Active (${cp.wheel_target || 'Chat'})` : `Copilot Mode: ${cp.controller_mode || 'auto'}`;
+    copBadge.className = cp.held ? 'game-badge playing' : 'game-badge';
+  }
+
+  const box = document.getElementById('fleetZonesBox');
+  const zones = Array.isArray(data.zones) ? data.zones : [];
+  if (box) {
+    box.innerHTML = '';
+    let connectedCount = 0;
+    for (const z of zones) {
+      if (z.is_connected) connectedCount++;
+      const pill = document.createElement('div');
+      pill.className = 'zone-pill';
+      pill.title = `${z.name} | Target: ${z.target} | ${z.led_count} LEDs`;
+      const dot = document.createElement('span');
+      dot.className = 'zone-dot' + (z.is_connected ? ' on' : '');
+      const label = document.createElement('span');
+      label.textContent = `${z.name} (${z.led_count})`;
+      pill.appendChild(dot);
+      pill.appendChild(label);
+      box.appendChild(pill);
+    }
+    const footer = document.getElementById('footerStats');
+    if (footer) {
+      footer.textContent = `${connectedCount} / ${zones.length} Active Hardware Zones`;
+    }
+  }
+}
+
+async function clearWeatherAlerts() {
+  try {
+    await apiJSON('/api/weather/alert', { method: 'DELETE' });
+    showToast('Cleared active weather alerts');
+    refresh();
+  } catch (_) {}
+}
+
+async function refresh() {
+  try {
+    const data = await apiJSON('/api/status');
+    currentRunning = data.current_effect || 'off';
+    if (data.brightness) renderBrightnessUI(data.brightness);
+    if (data.exhaust) renderExhaustUI(data.exhaust);
+    if (data.controller) renderControllerUI(data.controller);
+    if (data.music) renderMusicUI(data.music);
+    renderWeatherAndFleetUI(data);
+
+    const indicator = document.getElementById('indicator');
+    const statusText = document.getElementById('status');
+    const trayBtn = document.getElementById('trayBtn');
+    const blackoutBtn = document.getElementById('blackoutBtn');
+
+    if (trayBtn) {
+      trayBtn.textContent = data.tray_running ? 'Tray Active (Restart)' : 'Launch Tray App';
+    }
+
+    if (currentRunning && currentRunning !== 'off') {
+      indicator.classList.add('active');
+      const th = allThemesData.find(t => t.id === currentRunning);
+      const displayName = th ? th.name : currentRunning.replace(/_/g, ' ');
+      statusText.innerHTML = `Active: <strong>${esc(displayName)}</strong>`;
+      if (blackoutBtn) {
+        blackoutBtn.textContent = 'Turn Off Now (Blackout)';
+        blackoutBtn.classList.remove('blackout-active');
+      }
+    } else {
+      indicator.classList.remove('active');
+      statusText.innerHTML = 'Status: <strong>Off (Blackout)</strong>';
+      if (blackoutBtn) {
+        const prev = data.previous_effect ? ` (${data.previous_effect.replace(/_/g, ' ')})` : '';
+        blackoutBtn.textContent = `Exit Blackout Mode${prev}`;
+        blackoutBtn.classList.add('blackout-active');
+      }
+    }
+
+    document.querySelectorAll('.effect-card').forEach(card => {
+      card.classList.toggle('active', card.dataset.effect === currentRunning);
+    });
+  } catch (e) {
+    console.error('Status refresh error:', e);
+  }
+}
+
+async function startEffect(name) {
+  try {
+    await apiJSON('/api/effect/' + encodeURIComponent(name), { method: 'POST' });
+    refresh();
+  } catch (_) {}
+}
+
+async function toggleBlackout() {
+  try {
+    await apiJSON('/api/blackout/toggle', { method: 'POST' });
+    refresh();
+  } catch (_) {}
+}
+
+function onSearchChange() {
+  searchQuery = document.getElementById('searchBox').value.toLowerCase().trim();
+  renderThemes();
+}
+
+function selectCategory(cat) {
+  activeCategory = cat;
+  document.querySelectorAll('#catPills .cat-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.cat === cat);
+  });
+  renderThemes();
+}
+
+function renderCategoryPills(categories) {
+  const container = document.getElementById('catPills');
+  container.innerHTML = '';
+
+  const allBtn = document.createElement('button');
+  allBtn.className = 'cat-btn' + (activeCategory === 'All' ? ' active' : '');
+  allBtn.dataset.cat = 'All';
+  allBtn.textContent = `All Themes (${allThemesData.length})`;
+  allBtn.addEventListener('click', () => selectCategory('All'));
+  container.appendChild(allBtn);
+
+  for (const cat of categories) {
+    const btn = document.createElement('button');
+    btn.className = 'cat-btn' + (activeCategory === cat ? ' active' : '');
+    btn.dataset.cat = cat;
+    btn.textContent = cat;
+    btn.addEventListener('click', () => selectCategory(cat));
+    container.appendChild(btn);
+  }
+}
+
+function renderThemes() {
+  const sectionsContainer = document.getElementById('sections');
+  sectionsContainer.innerHTML = '';
+
+  const filtered = allThemesData.filter(th => {
+    const matchCat = (activeCategory === 'All' || th.category === activeCategory);
+    const matchSearch = (!searchQuery ||
+      th.name.toLowerCase().includes(searchQuery) ||
+      th.id.toLowerCase().includes(searchQuery) ||
+      (th.description && th.description.toLowerCase().includes(searchQuery)) ||
+      th.category.toLowerCase().includes(searchQuery)
+    );
+    return matchCat && matchSearch;
+  });
+
+  if (filtered.length === 0) {
+    sectionsContainer.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 3rem;">No matching themes found</div>';
+    return;
+  }
+
+  const groups = {};
+  for (const th of filtered) {
+    if (!groups[th.category]) groups[th.category] = [];
+    groups[th.category].push(th);
+  }
+
+  for (const [catName, list] of Object.entries(groups)) {
+    const title = document.createElement('div');
+    title.className = 'section-title';
+    title.textContent = `${catName} (${list.length})`;
+    sectionsContainer.appendChild(title);
+
+    const grid = document.createElement('div');
+    grid.className = 'grid';
+
+    for (const item of list) {
+      const card = document.createElement('div');
+      card.className = 'effect-card' + (item.id === currentRunning ? ' active' : '');
+      card.dataset.effect = item.id;
+      card.addEventListener('click', () => startEffect(item.id));
+
+      const swatchesHtml = (item.palette_hex || []).map(c =>
+        `<div class="swatch" style="background: #${esc(c)}" title="#${esc(c)}"></div>`
+      ).join('');
+
+      card.innerHTML = `
+        <div>
+          <div class="effect-name">${esc(item.name)}</div>
+          <div class="effect-desc">${esc(item.description || '')}</div>
+        </div>
+        <div class="effect-swatches">${swatchesHtml}</div>
+      `;
+      grid.appendChild(card);
+    }
+
+    sectionsContainer.appendChild(grid);
+  }
+}
+
+async function loadEffects() {
+  try {
+    const res = await apiJSON('/api/effects');
+    allThemesData = res.themes || [];
+
+    const countTag = document.getElementById('themeCountTag');
+    if (countTag) countTag.textContent = `${allThemesData.length} Bespoke Themes`;
+    const sb = document.getElementById('searchBox');
+    if (sb) sb.placeholder = `Search ${allThemesData.length} themes, weather, music, games...`;
+
+    const categories = [];
+    for (const th of allThemesData) {
+      if (th.category && !categories.includes(th.category)) {
+        categories.push(th.category);
+      }
+    }
+
+    renderCategoryPills(categories);
+    renderThemes();
+    await loadGames();
+    refresh();
+  } catch (e) {
+    console.error('Load effects error:', e);
+  }
+}
+
+function renderMusicUI(m) {
+  if (!m) return;
+  const cfg = m.config || {};
+  const tel = m.telemetry || {};
+  const rich = m.rich_audio || {};
+  const media = m.media || {};
+  const tr = m.track || {};
+
+  musicAutoEnabled = !!cfg.auto_music_mode;
+  const autoBtn = document.getElementById('musicAutoBtn');
+  if (autoBtn) {
+    autoBtn.textContent = 'Auto-Music: ' + (musicAutoEnabled ? 'ON' : 'OFF');
+  }
+
+  musicAutoGainEnabled = cfg.auto_gain !== false;
+  const autoGainBtn = document.getElementById('musicAutoGainBtn');
+  if (autoGainBtn) {
+    if (musicAutoGainEnabled && tel.signal_detected && typeof tel.auto_gain_db === 'number' && Number.isFinite(tel.auto_gain_db)) {
+      const sign = tel.auto_gain_db >= 0 ? '+' : '';
+      autoGainBtn.textContent = `Auto-Gain: ON (${sign}${tel.auto_gain_db.toFixed(1)} dB)`;
+    } else {
+      autoGainBtn.textContent = 'Auto-Gain: ' + (musicAutoGainEnabled ? 'ON' : 'OFF');
+    }
+  }
+
+  const srcSel = document.getElementById('musicSourceSelect');
+  if (srcSel && document.activeElement !== srcSel && cfg.capture_source) {
+    srcSel.value = cfg.capture_source;
+  }
+  const trigSel = document.getElementById('musicTriggerSelect');
+  if (trigSel && document.activeElement !== trigSel && cfg.trigger_mode) {
+    trigSel.value = cfg.trigger_mode;
+  }
+  const themeSel = document.getElementById('musicThemeSelect');
+  if (themeSel && document.activeElement !== themeSel && cfg.selected_theme) {
+    themeSel.value = cfg.selected_theme;
+  }
+
+  const epSel = document.getElementById('musicEndpointSelect');
+  if (epSel && document.activeElement !== epSel && Array.isArray(m.audio_endpoints)) {
+    const curVal = cfg.preferred_device_name || '';
+    epSel.innerHTML = '';
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = 'System Default Endpoint';
+    epSel.appendChild(defOpt);
+    for (const ep of m.audio_endpoints) {
+      const tag = ep.flow === 'capture' ? (ep.is_line_in ? '[Line-In]' : '[Mic]') : '[Out]';
+      const def = ep.is_default ? ' (Default)' : '';
+      const opt = document.createElement('option');
+      opt.value = ep.name;
+      opt.textContent = `${tag} ${ep.name}${def}`;
+      epSel.appendChild(opt);
+    }
+    epSel.value = curVal;
+  }
+
+  const sensSlider = document.getElementById('musicSensSlider');
+  const beatSlider = document.getElementById('musicBeatSlider');
+  if (sensSlider && document.activeElement !== sensSlider && cfg.sensitivity) {
+    sensSlider.value = cfg.sensitivity;
+  }
+  if (beatSlider && document.activeElement !== beatSlider && cfg.beat_boost) {
+    beatSlider.value = cfg.beat_boost;
+  }
+  onMusicSliderPreview();
+
+  const trackBadge = document.getElementById('musicTrackBadge');
+  if (trackBadge) {
+    const title = media.title || tr.title || '';
+    const artist = media.artist || tr.artist || '';
+    if (title) {
+      const dev = media.device_name ? ` on ${media.device_name}` : '';
+      const stat = media.is_playing ? 'Playing' : 'Paused';
+      trackBadge.textContent = `${stat}: ${artist ? artist + ' - ' : ''}${title}${dev}`;
+      trackBadge.classList.toggle('playing', !!media.is_playing);
+    } else if (rich.signal_detected || tel.signal_detected) {
+      trackBadge.textContent = `Live Audio Detected (${tel.active_backend || 'WASAPI'})`;
+      trackBadge.classList.add('playing');
+    } else {
+      trackBadge.textContent = 'Idle - Waiting for audio or Spotify';
+      trackBadge.classList.remove('playing');
+    }
+  }
+
+  const artThumb = document.getElementById('musicArtThumb');
+  const artURL = media.album_art_url || tr.album_art_url || '';
+  if (artThumb) {
+    if (artURL && artURL.startsWith('http')) {
+      if (artThumb.src !== artURL) artThumb.src = artURL;
+      artThumb.style.display = 'block';
+    } else {
+      artThumb.style.display = 'none';
+    }
+  }
+
+  const backendBadge = document.getElementById('musicBackendBadge');
+  if (backendBadge) {
+    backendBadge.textContent = tel.active_backend || `Source: ${cfg.capture_source || 'auto'}`;
+  }
+  const devSpan = document.getElementById('musicDeviceName');
+  if (devSpan) {
+    devSpan.textContent = tel.device_name || 'Default';
+  }
+  const bpmBadge = document.getElementById('musicBPMBadge');
+  if (bpmBadge) {
+    const bpm = (media.bpm || tr.bpm || tel.bpm || rich.bpm || 0);
+    bpmBadge.textContent = bpm > 0 ? `BPM: ${Math.round(bpm)}` : 'BPM: --';
+  }
+
+  updateSpectrumBars(rich.bands20 || tel.bands20 || rich.bands || tel.bands || []);
+
+  const swBox = document.getElementById('musicArtSwatches');
+  if (swBox) {
+    const pal = (media.palette && media.palette.length ? media.palette : tr.palette) || [];
+    swBox.innerHTML = pal.map(h => `<div style="width:14px;height:14px;border-radius:3px;background:#${esc(h)};border:1px solid rgba(255,255,255,0.3)" title="#${esc(h)}"></div>`).join('');
+  }
+}
+
+function onMusicSliderPreview() {
+  const s = document.getElementById('musicSensSlider');
+  const b = document.getElementById('musicBeatSlider');
+  const lbl = document.getElementById('musicSensLabel');
+  if (s && b && lbl) {
+    lbl.textContent = `${parseFloat(s.value).toFixed(2)}x / ${parseFloat(b.value).toFixed(2)}x`;
+  }
+}
+
+async function pushMusicSliders() {
+  const s = document.getElementById('musicSensSlider');
+  const b = document.getElementById('musicBeatSlider');
+  if (!s || !b) return;
+  await updateMusicSettings({
+    sensitivity: parseFloat(s.value),
+    beat_boost: parseFloat(b.value)
+  });
+}
+
+async function toggleMusicAuto() {
+  await updateMusicSettings({ auto_music_mode: !musicAutoEnabled });
+}
+
+async function toggleMusicAutoGain() {
+  await updateMusicSettings({ auto_gain: !musicAutoGainEnabled });
+}
+
+async function startSelectedMusicVisualizer() {
+  const sel = document.getElementById('musicThemeSelect');
+  const id = (sel && sel.value) ? sel.value : 'music_spectrum';
+  await updateMusicSettings({ selected_theme: id });
+  await startEffect(id);
+}
+
+async function updateMusicSettings(patch) {
+  try {
+    const m = await apiJSON('/api/music/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    });
+    renderMusicUI(m);
+  } catch (_) {}
+}
+
+async function saveSpotifyOAuth() {
+  const cid = document.getElementById('spClientId').value.trim();
+  const sec = document.getElementById('spClientSecret').value.trim();
+  const ref = document.getElementById('spRefreshToken').value.trim();
+  if (!cid || !ref) {
+    showToast('Client ID and Refresh Token are required for Spotify OAuth', true);
+    return;
+  }
+  await updateMusicSettings({
+    spotify_client_id: cid,
+    spotify_client_secret: sec,
+    spotify_refresh_token: ref
+  });
+  showToast('Saved Spotify Web API credentials');
+}
+
+loadEffects();
+connectWebSocket();
+setInterval(refresh, 3000);
+setInterval(loadGames, 6000);
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.qmake.stash
+*.exe
+*.dll
+*.log
+/arcobocconotto
+/-
+/bin/
+rust/target/
+rust/.cargo/config.toml
+rust/crates/arco-setup/assets/
+rust/dist/*.exe
+rust/dist/*.zip
+rust/dist/*.tar.gz
+rust/dist/arcobocconotto-setup

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>arcobocconotto - Sign In</title>
+<style>
+  :root {
+    --bg: #0b0c10;
+    --card: #131620;
+    --border: #222738;
+    --cyan: #00f0ff;
+    --purple: #9d4edd;
+    --text: #f0f2f8;
+    --muted: #8c93a8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    margin: 0;
+    padding: 1rem;
+  }
+  form {
+    width: 100%;
+    max-width: 360px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    padding: 2rem;
+    border-radius: 12px;
+    box-shadow: 0 10px 32px rgba(0,0,0,0.45);
+  }
+  h1 {
+    margin: 0 0 0.35rem 0;
+    font-size: 1.35rem;
+    color: var(--text);
+  }
+  .sub {
+    margin: 0 0 1.4rem 0;
+    font-size: 0.8rem;
+    color: var(--cyan);
+  }
+  label {
+    display: block;
+    font-size: 0.82rem;
+    color: var(--muted);
+    margin-bottom: 0.25rem;
+  }
+  input {
+    display: block;
+    width: 100%;
+    margin: 0.3rem 0 1rem 0;
+    padding: 0.62rem 0.75rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #0b0e16;
+    color: var(--text);
+    font-size: 0.92rem;
+    outline: none;
+  }
+  input:focus { border-color: var(--cyan); }
+  button {
+    width: 100%;
+    padding: 0.72rem;
+    border-radius: 8px;
+    border: none;
+    background: linear-gradient(135deg, var(--purple) 0%, #6d28d9 100%);
+    color: #fff;
+    font-weight: 600;
+    font-size: 0.92rem;
+    cursor: pointer;
+    transition: opacity 0.15s ease;
+  }
+  button:hover { opacity: 0.92; }
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>arcobocconotto</h1>
+  <div class="sub">RGB Fleet &amp; Peripherals Console</div>
+  <label>Username <input name="username" autocomplete="username" autofocus required></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit">Sign In</button>
+</form>
+</body>
+</html>

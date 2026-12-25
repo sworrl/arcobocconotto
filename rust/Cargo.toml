@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arco-core",
+    "crates/arco-hid",
+    "crates/arco-audio",
+    "crates/arco-media",
+    "crates/arco-weather",
+    "crates/arco-games",
+    "crates/arco-effects",
+    "crates/arco-server",
+    "crates/arco-cli",
+    "crates/arco-tray",
+    "crates/arco-daemon",
+    "crates/arco-setup",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+bcrypt = "0.17"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "ico"] }
+muda = "0.16"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["set-header", "cors"] }
+tracing = "0.1"
+tray-icon = "0.20"
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_Security_Cryptography",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_Properties",
+    "Media_Control",
+    "Foundation",
+    "Foundation_Collections",
+] }
+
+[profile.release]
+strip = false
+opt-level = 2

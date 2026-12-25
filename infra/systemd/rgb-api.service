@@ -1,0 +1,14 @@
+[Unit]
+Description=arcobocconotto RGB controller API
+After=network-online.target tunnel-guest.service tunnel-host.service
+Wants=tunnel-guest.service tunnel-host.service
+
+[Service]
+Type=simple
+Environment=BIND_ADDR=0.0.0.0:8000
+ExecStart=/usr/local/bin/arcobocconotto server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

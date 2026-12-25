@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Arcobocconotto RGB Tray
+GenericName=RGB Lighting & Game Profile Controller
+Comment=System Tray Controller for Arcobocconotto RGB Fleet, Weather & Per-Game Profiles
+Exec=rgbctl tray start
+TryExec=rgb-tray
+Icon=arcobocconotto
+Terminal=false
+Categories=Utility;Settings;HardwareSettings;
+Keywords=rgb;led;keyboard;openrgb;clevo;redragon;lighting;tray;games;arcobocconotto;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

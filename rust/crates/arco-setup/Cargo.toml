@@ -1,0 +1,21 @@
+[package]
+name = "arco-setup"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "arcobocconotto-setup"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arco-cli = { path = "../arco-cli" }
+arco-core = { path = "../arco-core" }
+clap.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

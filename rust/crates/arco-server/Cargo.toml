@@ -1,0 +1,29 @@
+[package]
+name = "arco-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arco-audio = { path = "../arco-audio" }
+arco-core = { path = "../arco-core" }
+arco-effects = { path = "../arco-effects" }
+arco-games = { path = "../arco-games" }
+arco-hid = { path = "../arco-hid" }
+arco-media = { path = "../arco-media" }
+arco-weather = { path = "../arco-weather" }
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+http = "1"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
