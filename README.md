@@ -4,6 +4,18 @@ Multi-device RGB lighting daemon, WebUI, system tray, and CLI written in Rust (1
 
 Name comes from *arcobaleno* (rainbow) and *bocconotto* (a Southern Italian pastry).
 
+## Live demo
+
+`music_spectrum` reacting live to Spotify playback with album-art color extraction and dynamic palette expansion on a Clevo per-key RGB keyboard (`048d:8910`).
+
+![Live music_spectrum demo driven by album-art dynamic palette](docs/media/music-spectrum-demo.gif)
+
+[Watch full 720p MP4 with audio](docs/media/music-spectrum-demo.mp4)
+
+| Landscape view | Portrait view |
+| --- | --- |
+| ![Per-key RGB spectrum reacting to album art (landscape)](docs/media/music-spectrum-landscape.jpg) | ![Per-key RGB spectrum reacting to album art (portrait)](docs/media/music-spectrum-portrait.jpg) |
+
 ## One-line install
 
 Windows (PowerShell):
