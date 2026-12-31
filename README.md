@@ -35,7 +35,7 @@ After install, open `http://127.0.0.1:8000/`. On first visit with no accounts co
 ## What is included
 
 - **12 Rust crates** in `rust/` producing `arcobocconotto` (daemon + HTTP/WebSocket server), `rgb-tray` (desktop tray companion), `rgbctl` (HMAC-signed CLI), `redragon-bridge` (standalone USB HID bridge), and `arcobocconotto-setup` (installer/updater).
-- **145 catalog themes** (`rgbctl list`): 117 animated palettes, 10 game tactical HUDs, 7 reactive typing/gamepad modes, and 13 music theme entries.
+- **165 catalog themes** (`rgbctl list`): 117 animated palettes, 10 game tactical HUDs, 27 reactive typing/gamepad modes, and 13 music theme entries.
 - **12 audio-reactive visualizers** (`music_spectrum`, `music_waterfall`, `music_bass_pulse`, `music_neon_equalizer`, `music_vu_meter`, `music_concert_rhythm`, `music_synthwave_audio`, `music_subwoofer_heat`, `music_frequency_rain`, `music_ambient_swell`, `music_strobe_rave`, `album_art_ambient`).
 - **Live weather engine** (9 weather modes): solar/lunar ephemeris, atmospheric optics, stormglass forecast, Kp geomagnetic aurora index, lightning flashes, and semaphore/morse display.
 - **Automatic game, emulator, and desktop app tracking**: scans local Steam libraries, RetroArch playlists, ES-DE XML gamelists, and foreground windows, with bespoke reactive themes for installed Steam games, input-mode awareness (`pad`, `kbm`, `hybrid`), 12 mechanics profiles, local Steam `librarycache` artwork palette extraction, and optional live screen color sync.
@@ -50,7 +50,7 @@ After install, open `http://127.0.0.1:8000/`. On first visit with no accounts co
 - **Stage 1 (shared wideband RMS AGC)**: measures 4096-sample ring RMS against `-16.0 dBFS` (`0.35s` upward attack, `1.8s` downward release, instant snap after `1.5s` silence) and applies one scalar gain (`-12.0` to `+42.0 dB` on loopback, `+24.0 dB` max on room mic) across the FFT input. Quiet Windows volume levels (`-72 dBFS` gate) stay active without changing relative dB ratios between frequency columns.
 - **Stage 2 (adaptive shared spectral window)**: tracks a shared ceiling and floor across the 20 tilt-adjusted band levels each frame (`[20/sens, 42/sens]` dB span, clamped inside `[14, 26]` min and `[24, 50]` max). Compressed mixes still fill all 6 keyboard rows while silent bands stay off.
 - Turn it off anytime in the WebUI (`Auto-Gain: ON/OFF`, which also displays live applied dB) or via CLI (`rgbctl music auto_gain off`). When off, it falls back to the manual `global_ref_db` + fixed span mapping.
-- **Palette sources** (in `rust/crates/arco-effects/src/music.rs` and `rust/crates/arco-media/src/sync.rs`): extracts 4 dominant colors from live album art and crossfades over `1.2s`, falls back to genre/artist palettes when metadata has no cover art, and falls back to the active music theme default palette for generic loopback audio.
+- **Palette sources and live album-art caching** (in `rust/crates/arco-effects/src/music.rs`, `rust/crates/arco-media/src/art_cache.rs`, and `rust/crates/arco-media/src/sync.rs`): extracts a 4-color ambient palette, bright `highlight_hex`, and 20 horizontal/vertical cover slices (`spectrum_cols` / `spectrum_top_cols`) so `music_spectrum` and `music_waterfall` color-code every bar and peak cap to the cover art without fading into dark backgrounds. Looks up missing cover art across Deezer, Apple iTunes Search, MusicBrainz + Cover Art Archive, and TheAudioDB. Caches played tracks and albums persistently at `~/.config/arcobocconotto/music_art_cache.json` (up to 2,000 tracks and 1,000 albums) so replays and other songs from the same album hit immediately. Inspect or reset via `rgbctl music cache [status|clear]` or `/api/music/cache`.
 - Supports `auto`, `loopback`, `room_mic`, `line_in`, and `spotify_connect` (BPM-clock synthesis when audio is playing remotely).
 
 ## Per-game reactive themes and live screen color sync
@@ -91,6 +91,7 @@ rgbctl resume                        # restore previous effect
 rgbctl blackout                      # toggle blackout
 rgbctl notify 00F0FF --style pulse --zones keyboard --duration 1800
 rgbctl music auto_gain on            # or off
+rgbctl music cache status            # or clear
 rgbctl music source loopback         # auto | loopback | room_mic | line_in | spotify_connect
 rgbctl music sensitivity 1.25
 rgbctl music beat 1.35

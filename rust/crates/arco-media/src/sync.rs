@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex, RwLock,
@@ -17,6 +17,11 @@ use arco_core::{is_dedicated_music_effect, is_transient_effect, AudioConfig, Tra
 
 #[cfg(not(windows))]
 use crate::media_linux::spawn_linux_mpris_watcher;
+use crate::art_cache::{
+    clean_search_token, extract_album_art_colors_from_bytes, get_music_art_cache_stats,
+    lookup_track_or_album, record_live_art_fetch, store_cached_art_entry, CacheLookup,
+    CachedArtEntry, MusicArtCacheStats,
+};
 use crate::media_windows::{spawn_platform_watcher, ObservedMedia};
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +83,14 @@ pub struct MediaPlaybackState {
     pub duration_ms: i64,
     pub album_art_url: String,
     pub palette: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub highlight_hex: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectrum_cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectrum_top_cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub art_source: String,
     pub style_hint: String,
     pub source: String,
     pub updated_at: Option<DateTime<Utc>>,
@@ -110,21 +123,44 @@ pub struct MusicFullStatus {
     pub track: TrackMetadata,
     pub audio_endpoints: Vec<AudioEndpointInfo>,
     pub music_themes: &'static [MusicThemeDef],
+    pub cache_stats: MusicArtCacheStats,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct EnrichResult {
     bpm: f64,
     energy: f64,
     genre: String,
+    album: String,
     duration_ms: i64,
     album_art_url: String,
     palette: Vec<String>,
+    highlight_hex: String,
+    spectrum_cols: Vec<String>,
+    spectrum_top_cols: Vec<String>,
+    art_source: String,
+}
+
+impl From<CachedArtEntry> for EnrichResult {
+    fn from(e: CachedArtEntry) -> Self {
+        Self {
+            bpm: e.bpm,
+            energy: if e.energy > 0.0 { e.energy } else { 0.75 },
+            genre: e.genre,
+            album: e.album,
+            duration_ms: e.duration_ms,
+            album_art_url: e.album_art_url,
+            palette: e.palette,
+            highlight_hex: e.highlight_hex,
+            spectrum_cols: e.spectrum_cols,
+            spectrum_top_cols: e.spectrum_top_cols,
+            art_source: e.art_source,
+        }
+    }
 }
 
 static MEDIA_STATE: LazyLock<RwLock<MediaPlaybackState>> = LazyLock::new(|| RwLock::new(MediaPlaybackState::default()));
 static TRACK_META: LazyLock<RwLock<TrackMetadata>> = LazyLock::new(|| RwLock::new(TrackMetadata::default()));
-static ENRICH_CACHE: LazyLock<Mutex<HashMap<String, EnrichResult>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static ENRICH_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static SPOTIFY_TOKEN: LazyLock<Mutex<(String, Option<Instant>)>> = LazyLock::new(|| Mutex::new((String::new(), None)));
 
@@ -391,6 +427,7 @@ pub fn get_music_full_status() -> MusicFullStatus {
         track,
         audio_endpoints: eps,
         music_themes: MUSIC_THEMES,
+        cache_stats: get_music_art_cache_stats(),
     }
 }
 
@@ -415,140 +452,247 @@ pub fn update_music_config(patch: MusicConfigPatch) -> anyhow::Result<MusicFullS
 }
 
 pub fn extract_palette_from_image_bytes(bytes: &[u8]) -> Option<Vec<String>> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgb8();
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut bins = vec![(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize); 36];
-    let mut neutral = (0.0f64, 0.0f64, 0.0f64, 0usize);
-    let sx = (w / 32).max(1);
-    let sy = (h / 32).max(1);
-    for y in (0..h).step_by(sy as usize) {
-        for x in (0..w).step_by(sx as usize) {
-            let p = img.get_pixel(x, y);
-            let (rf, gf, bf) = (p[0] as f64 / 255.0, p[1] as f64 / 255.0, p[2] as f64 / 255.0);
-            let max_c = rf.max(gf).max(bf);
-            let min_c = rf.min(gf).min(bf);
-            let d = max_c - min_c;
-            let sat = if max_c > 0.0 { d / max_c } else { 0.0 };
-            if sat < 0.16 || max_c < 0.14 {
-                neutral.0 += rf * 255.0;
-                neutral.1 += gf * 255.0;
-                neutral.2 += bf * 255.0;
-                neutral.3 += 1;
-                continue;
-            }
-            let hue = if d > 0.0 {
-                let h = if (max_c - rf).abs() < f64::EPSILON {
-                    60.0 * ((gf - bf) / d).rem_euclid(6.0)
-                } else if (max_c - gf).abs() < f64::EPSILON {
-                    60.0 * (((bf - rf) / d) + 2.0)
-                } else {
-                    60.0 * (((rf - gf) / d) + 4.0)
-                };
-                h.rem_euclid(360.0)
-            } else {
-                0.0
-            };
-            let bin = ((hue / 10.0) as usize) % 36;
-            let wt = sat * sat * 1.6 + (1.0 - (max_c - 0.65).abs()) * 0.6;
-            let slot = &mut bins[bin];
-            slot.0 += rf * 255.0 * wt;
-            slot.1 += gf * 255.0 * wt;
-            slot.2 += bf * 255.0 * wt;
-            slot.3 += wt;
-            slot.4 += 1;
-        }
-    }
-    let mut cands: Vec<(f64, f64, f64, f64)> = bins
-        .into_iter()
-        .filter(|b| b.4 > 0 && b.3 > 0.0)
-        .map(|b| {
-            let (mut r, mut g, mut bl) = (b.0 / b.3, b.1 / b.3, b.2 / b.3);
-            let m = r.max(g).max(bl);
-            if m > 5.0 && m < 190.0 {
-                let gain = (220.0 / m).min(2.2);
-                r = (r * gain).min(255.0);
-                g = (g * gain).min(255.0);
-                bl = (bl * gain).min(255.0);
-            }
-            (r, g, bl, b.3 * (1.0 + 0.05 * b.4 as f64))
-        })
-        .collect();
-    cands.sort_by(|a, b| b.3.total_cmp(&a.3));
-
-    let mut picked: Vec<(f64, f64, f64)> = Vec::new();
-    for (r, g, b, _) in cands {
-        if picked.iter().all(|&(pr, pg, pb)| ((r - pr).powi(2) + (g - pg).powi(2) + (b - pb).powi(2)).sqrt() >= 68.0) {
-            picked.push((r, g, b));
-            if picked.len() == 3 { break; }
-        }
-    }
-    if picked.is_empty() {
-        return Some(vec!["E8F0FF".into(), "64B5F6".into(), "FFD54F".into(), "101828".into()]);
-    }
-    while picked.len() < 3 {
-        let (r, g, b) = *picked.last().unwrap();
-        picked.push(((b * 0.7 + 40.0).min(255.0), (r * 0.7 + 40.0).min(255.0), (g * 0.8 + 60.0).min(255.0)));
-    }
-    let bg = if neutral.3 > 0 && (neutral.0 + neutral.1 + neutral.2) / (neutral.3 as f64) < 95.0 {
-        let inv = 0.45 / neutral.3 as f64;
-        ((neutral.0 * inv).max(8.0), (neutral.1 * inv).max(8.0), (neutral.2 * inv).max(10.0))
-    } else {
-        ((picked[0].0 * 0.14).max(6.0), (picked[0].1 * 0.14).max(6.0), (picked[0].2 * 0.16).max(12.0))
-    };
-    picked.push(bg);
-    Some(
-        picked
-            .into_iter()
-            .map(|(r, g, b)| format!("{:02X}{:02X}{:02X}", r.clamp(0.0, 255.0).round() as u8, g.clamp(0.0, 255.0).round() as u8, b.clamp(0.0, 255.0).round() as u8))
-            .collect(),
-    )
+    extract_album_art_colors_from_bytes(bytes).map(|c| c.palette)
 }
 
-fn clean_query_token(s: &str) -> String {
-    let mut t = s.trim();
-    if let Some(i) = t.find(" (feat.") { t = &t[..i]; }
-    if let Some(i) = t.find(" [") { t = &t[..i]; }
-    if let Some((first, _)) = t.split_once(',') { t = first.trim(); }
-    t.to_string()
+const HTTP_USER_AGENT: &str = "arcobocconotto/3.2.0 (https://github.com/sworrl/arcobocconotto)";
+
+fn encode_q(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-async fn fetch_enrichment(client: &reqwest::Client, title: &str, artist: &str, existing_art: &str) -> EnrichResult {
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent(HTTP_USER_AGENT)
+        .build()
+        .unwrap_or_default()
+}
+
+async fn fetch_enrichment(
+    client: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    album_hint: &str,
+    existing_art: &str,
+) -> EnrichResult {
     let mut res = EnrichResult {
         bpm: 0.0,
         energy: 0.75,
         genre: String::new(),
+        album: album_hint.trim().to_string(),
         duration_ms: 0,
-        album_art_url: existing_art.to_string(),
+        album_art_url: existing_art.trim().to_string(),
         palette: Vec::new(),
+        highlight_hex: String::new(),
+        spectrum_cols: Vec::new(),
+        spectrum_top_cols: Vec::new(),
+        art_source: if !existing_art.trim().is_empty() { "player".to_string() } else { String::new() },
     };
-    let mut parts = Vec::new();
-    if !artist.is_empty() { parts.push(format!("artist:\"{}\"", clean_query_token(artist))); }
-    if !title.is_empty() { parts.push(format!("track:\"{}\"", clean_query_token(title))); }
+    let a_clean = clean_search_token(artist);
+    let t_clean = clean_search_token(title);
+    let alb_clean = clean_search_token(album_hint);
+    let mut caa_bytes: Option<Vec<u8>> = None;
 
-    if !parts.is_empty() {
-        let q = url::form_urlencoded::byte_serialize(parts.join(" ").as_bytes()).collect::<String>();
-        let url_str = format!("https://api.deezer.com/search?limit=1&q={q}");
-        if let Ok(resp) = client.get(&url_str).send().await {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(hit) = val.get("data").and_then(|d| d.as_array()).and_then(|a| a.first()) {
-                    if let Some(dur) = hit.get("duration").and_then(|v| v.as_i64()) {
-                        res.duration_ms = dur * 1000;
-                    }
-                    if res.album_art_url.is_empty() {
-                        if let Some(u) = hit.pointer("/album/cover_medium").and_then(|v| v.as_str()) {
-                            res.album_art_url = u.to_string();
+    // 1. Deezer (fast, keyless, provides cover_big, album title, duration, and BPM)
+    if !a_clean.is_empty() || !t_clean.is_empty() {
+        let mut queries = Vec::new();
+        let mut qparts = Vec::new();
+        if !a_clean.is_empty() { qparts.push(format!("artist:\"{a_clean}\"")); }
+        if !t_clean.is_empty() { qparts.push(format!("track:\"{t_clean}\"")); }
+        if !qparts.is_empty() { queries.push(qparts.join(" ")); }
+        let plain = format!("{a_clean} {t_clean}").trim().to_string();
+        if !plain.is_empty() { queries.push(plain); }
+
+        for qraw in queries {
+            let url_str = format!("https://api.deezer.com/search?limit=3&q={}", encode_q(&qraw));
+            if let Ok(resp) = client.get(&url_str).send().await {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                        let a_low = a_clean.to_lowercase();
+                        let hit = arr
+                            .iter()
+                            .find(|h| {
+                                !a_low.is_empty()
+                                    && h.pointer("/artist/name")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_lowercase().contains(&a_low))
+                                        .unwrap_or(false)
+                            })
+                            .or_else(|| arr.first());
+                        if let Some(hit) = hit {
+                            if res.duration_ms <= 0 {
+                                if let Some(dur) = hit.get("duration").and_then(|v| v.as_i64()) {
+                                    res.duration_ms = dur * 1000;
+                                }
+                            }
+                            if res.album.is_empty() {
+                                if let Some(alb) = hit.pointer("/album/title").and_then(|v| v.as_str()) {
+                                    res.album = alb.to_string();
+                                }
+                            }
+                            if res.album_art_url.is_empty() {
+                                if let Some(u) = hit
+                                    .pointer("/album/cover_big")
+                                    .or_else(|| hit.pointer("/album/cover_medium"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    res.album_art_url = u.to_string();
+                                    res.art_source = "deezer".to_string();
+                                }
+                            }
+                            if let Some(tid) = hit.get("id").and_then(|v| v.as_i64()) {
+                                if let Ok(tr) = client.get(format!("https://api.deezer.com/track/{tid}")).send().await {
+                                    if let Ok(tv) = tr.json::<serde_json::Value>().await {
+                                        if let Some(b) = tv.get("bpm").and_then(|v| v.as_f64()) {
+                                            if (35.0..=240.0).contains(&b) {
+                                                res.bpm = b;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break;
                         }
                     }
-                    if let Some(tid) = hit.get("id").and_then(|v| v.as_i64()) {
-                        if let Ok(tr) = client.get(format!("https://api.deezer.com/track/{tid}")).send().await {
-                            if let Ok(tv) = tr.json::<serde_json::Value>().await {
-                                if let Some(b) = tv.get("bpm").and_then(|v| v.as_f64()) {
-                                    if (35.0..=240.0).contains(&b) {
-                                        res.bpm = b;
+                }
+            }
+            if !res.album_art_url.is_empty() {
+                break;
+            }
+        }
+        if res.album_art_url.is_empty() && !alb_clean.is_empty() {
+            let aq = format!("{a_clean} {alb_clean}").trim().to_string();
+            let url_str = format!("https://api.deezer.com/search/album?limit=3&q={}", encode_q(&aq));
+            if let Ok(resp) = client.get(&url_str).send().await {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(hit) = val.get("data").and_then(|d| d.as_array()).and_then(|a| a.first()) {
+                        if let Some(u) = hit
+                            .get("cover_big")
+                            .or_else(|| hit.get("cover_medium"))
+                            .and_then(|v| v.as_str())
+                        {
+                            res.album_art_url = u.to_string();
+                            res.art_source = "deezer".to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Apple iTunes Search (high-res 600x600 cover, genre, album)
+    if res.album_art_url.is_empty() || res.genre.is_empty() || res.album.is_empty() {
+        let term = format!("{a_clean} {t_clean}").trim().to_string();
+        if !term.is_empty() {
+            let url_str = format!("https://itunes.apple.com/search?media=music&entity=song&limit=5&term={}", encode_q(&term));
+            if let Ok(resp) = client.get(&url_str).send().await {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
+                        let a_low = a_clean.to_lowercase();
+                        let hit = arr
+                            .iter()
+                            .find(|h| {
+                                !a_low.is_empty()
+                                    && h.get("artistName")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_lowercase().contains(&a_low))
+                                        .unwrap_or(false)
+                            })
+                            .or_else(|| arr.first());
+                        if let Some(hit) = hit {
+                            if res.genre.is_empty() {
+                                res.genre = hit.get("primaryGenreName").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                            }
+                            if res.album.is_empty() {
+                                res.album = hit.get("collectionName").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                            }
+                            if res.album_art_url.is_empty() {
+                                if let Some(art) = hit.get("artworkUrl100").and_then(|s| s.as_str()) {
+                                    res.album_art_url = art.replace("100x100bb", "600x600bb");
+                                    res.art_source = "itunes".to_string();
+                                }
+                            }
+                            if res.duration_ms <= 0 {
+                                res.duration_ms = hit.get("trackTimeMillis").and_then(|d| d.as_i64()).unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if res.album_art_url.is_empty() && !alb_clean.is_empty() {
+            let term = format!("{a_clean} {alb_clean}").trim().to_string();
+            let url_str = format!("https://itunes.apple.com/search?media=music&entity=album&limit=3&term={}", encode_q(&term));
+            if let Ok(resp) = client.get(&url_str).send().await {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(hit) = v.get("results").and_then(|r| r.as_array()).and_then(|a| a.first()) {
+                        if let Some(art) = hit.get("artworkUrl100").and_then(|s| s.as_str()) {
+                            res.album_art_url = art.replace("100x100bb", "600x600bb");
+                            res.art_source = "itunes".to_string();
+                        }
+                        if res.genre.is_empty() {
+                            res.genre = hit.get("primaryGenreName").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. MusicBrainz + Cover Art Archive fallback
+    if res.album_art_url.is_empty() && (!t_clean.is_empty() || !alb_clean.is_empty()) {
+        let mb_url = if !alb_clean.is_empty() && !a_clean.is_empty() {
+            let q = format!("release:\"{alb_clean}\" AND artist:\"{a_clean}\"");
+            format!("https://musicbrainz.org/ws/2/release/?fmt=json&limit=3&query={}", encode_q(&q))
+        } else if !a_clean.is_empty() {
+            let q = format!("recording:\"{t_clean}\" AND artist:\"{a_clean}\"");
+            format!("https://musicbrainz.org/ws/2/recording/?fmt=json&limit=3&query={}", encode_q(&q))
+        } else {
+            let q = format!("recording:\"{t_clean}\"");
+            format!("https://musicbrainz.org/ws/2/recording/?fmt=json&limit=3&query={}", encode_q(&q))
+        };
+        if let Ok(resp) = client.get(&mb_url).header(reqwest::header::USER_AGENT, HTTP_USER_AGENT).send().await {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                let mut rel_ids: Vec<(String, String)> = Vec::new();
+                if let Some(rels) = v.get("releases").and_then(|x| x.as_array()) {
+                    for r in rels.iter().take(3) {
+                        if let Some(id) = r.get("id").and_then(|x| x.as_str()) {
+                            let ttl = r.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            rel_ids.push((id.to_string(), ttl));
+                        }
+                    }
+                }
+                if let Some(recs) = v.get("recordings").and_then(|x| x.as_array()) {
+                    for rec in recs.iter().take(3) {
+                        if res.genre.is_empty() {
+                            if let Some(tag) = rec.pointer("/tags/0/name").and_then(|x| x.as_str()) {
+                                res.genre = tag.to_string();
+                            }
+                        }
+                        if let Some(rels) = rec.get("releases").and_then(|x| x.as_array()) {
+                            for r in rels.iter().take(2) {
+                                if let Some(id) = r.get("id").and_then(|x| x.as_str()) {
+                                    let ttl = r.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    rel_ids.push((id.to_string(), ttl));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (mbid, rtitle) in rel_ids.into_iter().take(4) {
+                    let caa_url = format!("https://coverartarchive.org/release/{mbid}/front-250");
+                    if let Ok(cresp) = client.get(&caa_url).header(reqwest::header::USER_AGENT, HTTP_USER_AGENT).send().await {
+                        if cresp.status().is_success() {
+                            if let Ok(b) = cresp.bytes().await {
+                                if !b.is_empty() && extract_album_art_colors_from_bytes(&b).is_some() {
+                                    res.album_art_url = caa_url;
+                                    res.art_source = "musicbrainz_caa".to_string();
+                                    if res.album.is_empty() && !rtitle.is_empty() {
+                                        res.album = rtitle;
                                     }
+                                    caa_bytes = Some(b.to_vec());
+                                    break;
                                 }
                             }
                         }
@@ -558,37 +702,71 @@ async fn fetch_enrichment(client: &reqwest::Client, title: &str, artist: &str, e
         }
     }
 
-    if res.album_art_url.is_empty() || res.genre.is_empty() {
-        let term = format!("{} {}", clean_query_token(artist), clean_query_token(title)).trim().to_string();
-        if !term.is_empty() {
-            let q = url::form_urlencoded::byte_serialize(term.as_bytes()).collect::<String>();
-            if let Ok(resp) = client.get(format!("https://itunes.apple.com/search?media=music&entity=song&limit=1&term={q}")).send().await {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    if let Some(hit) = v.get("results").and_then(|r| r.as_array()).and_then(|a| a.first()) {
-                        if res.genre.is_empty() {
-                            res.genre = hit.get("primaryGenreName").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                        }
-                        if res.album_art_url.is_empty() {
-                            if let Some(art) = hit.get("artworkUrl100").and_then(|s| s.as_str()) {
-                                res.album_art_url = art.replace("100x100bb", "250x250bb");
-                            }
-                        }
-                        if res.duration_ms <= 0 {
-                            res.duration_ms = hit.get("trackTimeMillis").and_then(|d| d.as_i64()).unwrap_or(0);
-                        }
+    // 4. TheAudioDB fallback
+    if res.album_art_url.is_empty() && !a_clean.is_empty() {
+        let tadb_url = if !t_clean.is_empty() {
+            format!(
+                "https://www.theaudiodb.com/api/v1/json/2/searchtrack.php?s={}&t={}",
+                encode_q(&a_clean),
+                encode_q(&t_clean)
+            )
+        } else {
+            format!(
+                "https://www.theaudiodb.com/api/v1/json/2/searchalbum.php?s={}&a={}",
+                encode_q(&a_clean),
+                encode_q(&alb_clean)
+            )
+        };
+        if let Ok(resp) = client.get(&tadb_url).send().await {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                let hit = v
+                    .get("track")
+                    .or_else(|| v.get("album"))
+                    .and_then(|x| x.as_array())
+                    .and_then(|a| a.first());
+                if let Some(hit) = hit {
+                    if let Some(thumb) = hit
+                        .get("strAlbumThumb")
+                        .or_else(|| hit.get("strTrackThumb"))
+                        .and_then(|s| s.as_str())
+                        .filter(|s| s.starts_with("http"))
+                    {
+                        res.album_art_url = thumb.to_string();
+                        res.art_source = "theaudiodb".to_string();
+                    }
+                    if res.album.is_empty() {
+                        res.album = hit.get("strAlbum").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                    }
+                    if res.genre.is_empty() {
+                        res.genre = hit.get("strGenre").and_then(|s| s.as_str()).unwrap_or("").to_string();
                     }
                 }
             }
         }
     }
 
-    if res.album_art_url.starts_with("http") {
-        if let Ok(resp) = client.get(&res.album_art_url).send().await {
-            if let Ok(bytes) = resp.bytes().await {
-                if let Some(pal) = extract_palette_from_image_bytes(&bytes) {
-                    res.palette = pal;
-                }
-            }
+    // Extract 4-color dominant palette + 20-column horizontal/vertical cover slices + bright highlight.
+    let fetched_bytes = if let Some(b) = caa_bytes {
+        Some(b)
+    } else if res.album_art_url.starts_with("http") {
+        match client
+            .get(&res.album_art_url)
+            .header(reqwest::header::USER_AGENT, HTTP_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.bytes().await.ok().map(|b| b.to_vec()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(bytes) = fetched_bytes {
+        if let Some(art) = extract_album_art_colors_from_bytes(&bytes) {
+            res.palette = art.palette;
+            res.highlight_hex = art.highlight_hex;
+            res.spectrum_cols = art.spectrum_cols;
+            res.spectrum_top_cols = art.spectrum_top_cols;
         }
     }
     res
@@ -613,7 +791,6 @@ fn process_observed_media(
     rt_handle: &tokio::runtime::Handle,
 ) {
     let now = Utc::now();
-    let cfg = get_audio_config();
     let tel = get_audio_telemetry();
     let mut is_remote = obs.source.contains("spotify_api");
     if !is_remote && obs.is_playing && !obs.app.is_empty() && tel.raw_peak < 0.0005 {
@@ -630,9 +807,23 @@ fn process_observed_media(
     };
 
     let key = format!("{} - {}", obs.artist.trim(), obs.title.trim()).to_lowercase();
-    let enriched = if !obs.title.is_empty() {
-        let cached = ENRICH_CACHE.lock().unwrap().get(&key).cloned();
-        if cached.is_none() {
+    let enriched: Option<EnrichResult> = if !obs.title.is_empty() {
+        let lookup = lookup_track_or_album(&obs.artist, &obs.title, &obs.album);
+        let (immediate, need_fetch) = match lookup {
+            CacheLookup::TrackHit(e) => {
+                let has_cols = e.spectrum_cols.len() == 20;
+                let mut er = EnrichResult::from(e);
+                er.art_source = "cache_track".to_string();
+                (Some(er), !has_cols)
+            }
+            CacheLookup::AlbumHit(e) => {
+                let need_bpm = e.bpm <= 0.0;
+                let er = EnrichResult::from(e);
+                (Some(er), need_bpm)
+            }
+            CacheLookup::Miss => (None, true),
+        };
+        if need_fetch {
             let mut inf = ENRICH_IN_FLIGHT.lock().unwrap();
             if !inf.contains(&key) {
                 inf.insert(key.clone());
@@ -641,11 +832,45 @@ fn process_observed_media(
                 let k = key.clone();
                 let t = obs.title.clone();
                 let a = obs.artist.clone();
+                let alb = obs.album.clone();
                 let art = obs.art_url.clone();
+                let prev_imm = immediate.clone();
                 let coord_c = Arc::clone(coord);
                 rt_handle.spawn(async move {
-                    let res = fetch_enrichment(&c, &t, &a, &art).await;
-                    ENRICH_CACHE.lock().unwrap().insert(k.clone(), res.clone());
+                    record_live_art_fetch();
+                    let fetched = fetch_enrichment(&c, &t, &a, &alb, &art).await;
+                    // Never clobber a valid cached album palette with an empty live result
+                    let res = if let Some(ref base) = prev_imm {
+                        if fetched.spectrum_cols.is_empty() && !base.spectrum_cols.is_empty() {
+                            let mut merged = base.clone();
+                            if fetched.bpm > 0.0 { merged.bpm = fetched.bpm; }
+                            if !fetched.genre.is_empty() && merged.genre.is_empty() { merged.genre = fetched.genre.clone(); }
+                            if fetched.duration_ms > 0 && merged.duration_ms <= 0 { merged.duration_ms = fetched.duration_ms; }
+                            merged
+                        } else {
+                            fetched
+                        }
+                    } else {
+                        fetched
+                    };
+                    if !res.palette.is_empty() || !res.spectrum_cols.is_empty() {
+                        store_cached_art_entry(CachedArtEntry {
+                            artist: a.clone(),
+                            album: if !res.album.is_empty() { res.album.clone() } else { alb.clone() },
+                            title: t.clone(),
+                            genre: res.genre.clone(),
+                            bpm: res.bpm,
+                            energy: res.energy,
+                            duration_ms: res.duration_ms,
+                            album_art_url: res.album_art_url.clone(),
+                            palette: res.palette.clone(),
+                            highlight_hex: res.highlight_hex.clone(),
+                            spectrum_cols: res.spectrum_cols.clone(),
+                            spectrum_top_cols: res.spectrum_top_cols.clone(),
+                            art_source: res.art_source.clone(),
+                            ..Default::default()
+                        });
+                    }
                     ENRICH_IN_FLIGHT.lock().unwrap().remove(&k);
                     let cur = get_media_playback_state();
                     let cur_k = format!("{} - {}", cur.artist.trim(), cur.title.trim()).to_lowercase();
@@ -653,13 +878,17 @@ fn process_observed_media(
                         let mut tm = TrackMetadata {
                             title: cur.title.clone(),
                             artist: cur.artist.clone(),
-                            album: cur.album.clone(),
+                            album: if cur.album.is_empty() { res.album.clone() } else { cur.album.clone() },
                             genre: res.genre.clone(),
                             bpm: res.bpm,
                             energy: res.energy,
                             duration_ms: if cur.duration_ms > 0 { cur.duration_ms } else { res.duration_ms },
                             album_art_url: if cur.album_art_url.is_empty() { res.album_art_url.clone() } else { cur.album_art_url.clone() },
                             palette: res.palette.clone(),
+                            highlight_hex: res.highlight_hex.clone(),
+                            spectrum_cols: res.spectrum_cols.clone(),
+                            spectrum_top_cols: res.spectrum_top_cols.clone(),
+                            art_source: res.art_source.clone(),
                             style_hint: String::new(),
                             is_playing: cur.is_playing,
                             source: cur.source.clone(),
@@ -680,11 +909,16 @@ fn process_observed_media(
                             updated_at: Some(Instant::now()),
                         });
                         let mut updated = cur;
+                        updated.album = tm.album.clone();
                         updated.genre = tm.genre.clone();
                         updated.bpm = tm.bpm;
                         updated.energy = tm.energy;
                         updated.album_art_url = tm.album_art_url.clone();
                         updated.palette = tm.palette.clone();
+                        updated.highlight_hex = tm.highlight_hex.clone();
+                        updated.spectrum_cols = tm.spectrum_cols.clone();
+                        updated.spectrum_top_cols = tm.spectrum_top_cols.clone();
+                        updated.art_source = tm.art_source.clone();
                         updated.style_hint = tm.style_hint.clone();
                         *MEDIA_STATE.write().unwrap() = updated;
                         coord_c.on_track_changed(tm);
@@ -692,7 +926,7 @@ fn process_observed_media(
                 });
             }
         }
-        cached
+        immediate
     } else {
         None
     };
@@ -710,11 +944,16 @@ fn process_observed_media(
     };
     if let Some(ref e) = enriched {
         if !e.genre.is_empty() { tm.genre = e.genre.clone(); }
+        if tm.album.is_empty() && !e.album.is_empty() { tm.album = e.album.clone(); }
         if e.bpm > 0.0 { tm.bpm = e.bpm; }
         if e.energy > 0.0 { tm.energy = e.energy; }
         if tm.album_art_url.is_empty() && !e.album_art_url.is_empty() { tm.album_art_url = e.album_art_url.clone(); }
         if tm.duration_ms <= 0 && e.duration_ms > 0 { tm.duration_ms = e.duration_ms; }
         if !e.palette.is_empty() { tm.palette = e.palette.clone(); }
+        if !e.highlight_hex.is_empty() { tm.highlight_hex = e.highlight_hex.clone(); }
+        if !e.spectrum_cols.is_empty() { tm.spectrum_cols = e.spectrum_cols.clone(); }
+        if !e.spectrum_top_cols.is_empty() { tm.spectrum_top_cols = e.spectrum_top_cols.clone(); }
+        if !e.art_source.is_empty() { tm.art_source = e.art_source.clone(); }
     }
     classify_music_style_and_palette(&mut tm);
 
@@ -752,6 +991,10 @@ fn process_observed_media(
         duration_ms: tm.duration_ms,
         album_art_url: tm.album_art_url.clone(),
         palette: tm.palette.clone(),
+        highlight_hex: tm.highlight_hex.clone(),
+        spectrum_cols: tm.spectrum_cols.clone(),
+        spectrum_top_cols: tm.spectrum_top_cols.clone(),
+        art_source: tm.art_source.clone(),
         style_hint: tm.style_hint.clone(),
         source: obs.source.to_string(),
         updated_at: Some(now),
@@ -800,10 +1043,7 @@ async fn valid_spotify_token(client: &reqwest::Client, cfg: &AudioConfig) -> Opt
 
 pub fn start_media_sync_watcher(coord: Arc<dyn EffectCoordinator>, rt_handle: tokio::runtime::Handle) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
+    let client = build_http_client();
 
     // Platform watcher (WinRT GSMTC + EnumWindows on Windows, playerctl/MPRIS on Linux)
     {
@@ -953,9 +1193,113 @@ pub fn start_media_sync_watcher(coord: Arc<dyn EffectCoordinator>, rt_handle: to
 
 pub fn set_manual_track_metadata(mut meta: TrackMetadata) -> TrackMetadata {
     meta.last_update = Some(Utc::now());
+    if meta.palette.is_empty() || meta.spectrum_cols.len() != 20 {
+        match lookup_track_or_album(&meta.artist, &meta.title, &meta.album) {
+            CacheLookup::TrackHit(e) => {
+                if meta.palette.is_empty() { meta.palette = e.palette; }
+                if meta.highlight_hex.is_empty() { meta.highlight_hex = e.highlight_hex; }
+                if meta.spectrum_cols.len() != 20 { meta.spectrum_cols = e.spectrum_cols; }
+                if meta.spectrum_top_cols.len() != 20 { meta.spectrum_top_cols = e.spectrum_top_cols; }
+                if meta.album_art_url.is_empty() { meta.album_art_url = e.album_art_url; }
+                if meta.album.is_empty() { meta.album = e.album; }
+                if meta.genre.is_empty() { meta.genre = e.genre; }
+                if meta.bpm <= 0.0 { meta.bpm = e.bpm; }
+                meta.art_source = "cache_track".to_string();
+            }
+            CacheLookup::AlbumHit(e) => {
+                if meta.palette.is_empty() { meta.palette = e.palette; }
+                if meta.highlight_hex.is_empty() { meta.highlight_hex = e.highlight_hex; }
+                if meta.spectrum_cols.len() != 20 { meta.spectrum_cols = e.spectrum_cols; }
+                if meta.spectrum_top_cols.len() != 20 { meta.spectrum_top_cols = e.spectrum_top_cols; }
+                if meta.album_art_url.is_empty() { meta.album_art_url = e.album_art_url; }
+                if meta.genre.is_empty() { meta.genre = e.genre; }
+                meta.art_source = "cache_album".to_string();
+            }
+            CacheLookup::Miss => {}
+        }
+    }
     classify_music_style_and_palette(&mut meta);
     *TRACK_META.write().unwrap() = meta.clone();
+    let mut ms = MEDIA_STATE.write().unwrap();
+    ms.title = meta.title.clone();
+    ms.artist = meta.artist.clone();
+    ms.album = meta.album.clone();
+    ms.genre = meta.genre.clone();
+    ms.bpm = meta.bpm;
+    ms.album_art_url = meta.album_art_url.clone();
+    ms.palette = meta.palette.clone();
+    ms.highlight_hex = meta.highlight_hex.clone();
+    ms.spectrum_cols = meta.spectrum_cols.clone();
+    ms.spectrum_top_cols = meta.spectrum_top_cols.clone();
+    ms.art_source = meta.art_source.clone();
+    ms.style_hint = meta.style_hint.clone();
+    ms.updated_at = Some(Utc::now());
     meta
+}
+
+pub async fn enrich_track_now(mut meta: TrackMetadata) -> TrackMetadata {
+    if meta.title.trim().is_empty() && meta.album.trim().is_empty() {
+        return set_manual_track_metadata(meta);
+    }
+    // Check persistent track/album cache first
+    match lookup_track_or_album(&meta.artist, &meta.title, &meta.album) {
+        CacheLookup::TrackHit(e) if e.spectrum_cols.len() == 20 => {
+            meta.palette = e.palette;
+            meta.highlight_hex = e.highlight_hex;
+            meta.spectrum_cols = e.spectrum_cols;
+            meta.spectrum_top_cols = e.spectrum_top_cols;
+            if meta.album_art_url.is_empty() { meta.album_art_url = e.album_art_url; }
+            if meta.album.is_empty() { meta.album = e.album; }
+            if meta.genre.is_empty() { meta.genre = e.genre; }
+            if meta.bpm <= 0.0 { meta.bpm = e.bpm; }
+            meta.art_source = "cache_track".to_string();
+            return set_manual_track_metadata(meta);
+        }
+        CacheLookup::AlbumHit(e) if e.spectrum_cols.len() == 20 => {
+            meta.palette = e.palette;
+            meta.highlight_hex = e.highlight_hex;
+            meta.spectrum_cols = e.spectrum_cols;
+            meta.spectrum_top_cols = e.spectrum_top_cols;
+            if meta.album_art_url.is_empty() { meta.album_art_url = e.album_art_url; }
+            if meta.genre.is_empty() { meta.genre = e.genre; }
+            meta.art_source = "cache_album".to_string();
+            return set_manual_track_metadata(meta);
+        }
+        _ => {}
+    }
+    let client = build_http_client();
+    record_live_art_fetch();
+    let res = fetch_enrichment(&client, &meta.title, &meta.artist, &meta.album, &meta.album_art_url).await;
+    if !res.palette.is_empty() { meta.palette = res.palette.clone(); }
+    if !res.highlight_hex.is_empty() { meta.highlight_hex = res.highlight_hex.clone(); }
+    if !res.spectrum_cols.is_empty() { meta.spectrum_cols = res.spectrum_cols.clone(); }
+    if !res.spectrum_top_cols.is_empty() { meta.spectrum_top_cols = res.spectrum_top_cols.clone(); }
+    if meta.album_art_url.is_empty() && !res.album_art_url.is_empty() { meta.album_art_url = res.album_art_url.clone(); }
+    if meta.album.is_empty() && !res.album.is_empty() { meta.album = res.album.clone(); }
+    if meta.genre.is_empty() && !res.genre.is_empty() { meta.genre = res.genre.clone(); }
+    if meta.bpm <= 0.0 && res.bpm > 0.0 { meta.bpm = res.bpm; }
+    if meta.duration_ms <= 0 && res.duration_ms > 0 { meta.duration_ms = res.duration_ms; }
+    if !res.art_source.is_empty() { meta.art_source = res.art_source.clone(); }
+
+    if !meta.palette.is_empty() || !meta.spectrum_cols.is_empty() {
+        store_cached_art_entry(CachedArtEntry {
+            artist: meta.artist.clone(),
+            album: meta.album.clone(),
+            title: meta.title.clone(),
+            genre: meta.genre.clone(),
+            bpm: meta.bpm,
+            energy: if meta.energy > 0.0 { meta.energy } else { 0.75 },
+            duration_ms: meta.duration_ms,
+            album_art_url: meta.album_art_url.clone(),
+            palette: meta.palette.clone(),
+            highlight_hex: meta.highlight_hex.clone(),
+            spectrum_cols: meta.spectrum_cols.clone(),
+            spectrum_top_cols: meta.spectrum_top_cols.clone(),
+            art_source: meta.art_source.clone(),
+            ..Default::default()
+        });
+    }
+    set_manual_track_metadata(meta)
 }
 
 pub fn current_audio_state_for_effects() -> arco_core::AudioState {

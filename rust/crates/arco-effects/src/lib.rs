@@ -4,6 +4,7 @@ pub mod game_profiles;
 pub mod key_tracker;
 pub mod music;
 pub mod reactive;
+pub mod reactive_touch;
 pub mod themes;
 pub mod weather;
 

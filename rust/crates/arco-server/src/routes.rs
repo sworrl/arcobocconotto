@@ -29,7 +29,10 @@ use arco_hid::{
     set_keyboard_brightness_full, simulate_controller_event, synthesize_game_theme,
     update_exhaust_partial,
 };
-use arco_media::{get_music_full_status, update_music_config, MusicConfigPatch};
+use arco_media::{
+    clear_music_art_cache, enrich_track_now, get_music_art_cache_stats, get_music_full_status,
+    update_music_config, MusicConfigPatch,
+};
 use arco_weather::{compute_stormglass, get_semaphore_pose, text_to_morse, WeatherAlert, WeatherConfig, WeatherData, WeatherManager};
 
 use crate::ws::{extract_client_ip, extract_cookie, restore_areas_on_wake, ws_handler, WsAppState, WsHub};
@@ -95,6 +98,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/zone/{index}/color", post(handle_set_zone_color))
         .route("/music/track", get(handle_track_get).post(handle_track_push))
         .route("/music/palette", post(handle_palette_push))
+        .route("/music/cache", get(handle_music_cache_get))
+        .route("/music/cache/clear", post(handle_music_cache_clear))
         .route("/music/status", get(handle_music_status))
         .route("/music/config", get(handle_music_status).post(handle_music_config))
         .route("/weather", get(handle_weather_get).post(handle_weather_push))
@@ -539,17 +544,37 @@ async fn handle_audio_push(State(st): State<Arc<AppState>>, Json(audio): Json<Au
 }
 
 async fn handle_track_push(State(st): State<Arc<AppState>>, Json(meta): Json<TrackMetadata>) -> Json<Value> {
-    st.engine.push_track_metadata(meta);
-    let stored = st.engine.get_track_metadata();
+    let stored = if meta.spectrum_cols.len() == 20 || meta.title.trim().is_empty() {
+        st.engine.push_track_metadata(meta);
+        st.engine.get_track_metadata()
+    } else {
+        enrich_track_now(meta).await
+    };
     st.ws_hub.broadcast_track_changed(&stored);
     Json(json!({
         "ok": true,
         "title": stored.title,
         "artist": stored.artist,
+        "album": stored.album,
         "genre": stored.genre,
         "style_hint": stored.style_hint,
+        "art_source": stored.art_source,
+        "highlight_hex": stored.highlight_hex,
         "palette": stored.palette,
+        "spectrum_cols": stored.spectrum_cols,
+        "spectrum_top_cols": stored.spectrum_top_cols,
     }))
+}
+
+async fn handle_music_cache_get() -> Json<Value> {
+    Json(serde_json::to_value(get_music_art_cache_stats()).unwrap_or(Value::Null))
+}
+
+async fn handle_music_cache_clear() -> Response {
+    match clear_music_art_cache() {
+        Ok(stats) => Json(json!({ "ok": true, "cache_stats": stats })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
 }
 
 async fn handle_track_get(State(st): State<Arc<AppState>>) -> Json<TrackMetadata> {
@@ -663,7 +688,7 @@ async fn handle_pair_verify(
             "device_name": dev.name,
             "api_key_id": dev.key_id,
             "auth_token": token,
-            "server_version": "3.1.0",
+            "server_version": "3.2.0",
             "ws_endpoint": "/ws",
         }))
         .into_response(),

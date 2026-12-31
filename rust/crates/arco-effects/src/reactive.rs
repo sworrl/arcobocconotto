@@ -14,19 +14,41 @@ use arco_hid::{
 
 use crate::engine::current_engine_audio_merged;
 use crate::key_tracker::{ensure_key_tracker_started, snapshot_reactive_keys, ReactiveSnapshot};
+use crate::reactive_touch::run_extra_reactive_touch;
 use crate::themes::{blend_palette, MotionType, ThemeDef};
 
 pub static REACTIVE_THEMES: &[ThemeDef] = &[
-    ThemeDef { id: "type_follow", name: "Type Follow (Comet Trail)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Gliding cursor halo and white-to-cyan-to-magenta comet trails on every keypress", palette_hex: &["00F0FF", "FF007F", "FFFFFF", "112244"], motion: MotionType::Wave, speed: 1.0 },
-    ThemeDef { id: "key_ripple", name: "Press & Ripple (Shockwave)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "2D circular shockwaves expanding outward across the keyboard matrix from each key strike", palette_hex: &["00FFFF", "8A2BE2", "FF1493", "0A1E3C"], motion: MotionType::Wave, speed: 1.0 },
-    ThemeDef { id: "key_crosshair", name: "Laser Crosshair (Row & Col)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "High-speed horizontal and vertical laser beams firing across the pressed row and column", palette_hex: &["FF0055", "00F0FF", "FFFFFF", "220033"], motion: MotionType::Wave, speed: 1.0 },
-    ThemeDef { id: "key_supernova", name: "Key Supernova & Ember Rain", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "3x3 starburst bloom on impact with cascading digital embers down adjacent columns", palette_hex: &["FFD700", "FF4500", "00FF88", "08241C"], motion: MotionType::Wave, speed: 1.0 },
-    ThemeDef { id: "key_heatmap", name: "Typing Heatmap & Overdrive", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Live thermal key map warming from ice blue to emerald, gold, and magma red as you type", palette_hex: &["00A8FF", "00FF66", "FFD700", "FF2200"], motion: MotionType::Wave, speed: 1.0 },
-    ThemeDef { id: "key_synth_wave", name: "Reactive Synthwave Horizon", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Flowing Outrun sunset backdrop with inverted electric cyan shockwaves on keypress", palette_hex: &["FF007F", "7A00FF", "00FFFF", "FFE600"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "type_follow", name: "Type Follow (Comet Trail)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Gliding cursor halo and multi-node comet ribbons linking recent keystrokes", palette_hex: &["00F0FF", "FF007F", "FFFFFF", "112244"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_ripple", name: "Press & Ripple (Shockwave)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "2D circular shockwaves with constructive multi-ring interference blooms", palette_hex: &["00FFFF", "8A2BE2", "FF1493", "0A1E3C"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_crosshair", name: "Laser Crosshair (Row & Col)", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Row and column laser beams with bright bloom flares at beam intersections", palette_hex: &["FF0055", "00F0FF", "FFFFFF", "220033"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_supernova", name: "Key Supernova & Ember Rain", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Starburst bloom with cascading digital embers splashing off the bottom row", palette_hex: &["FFD700", "FF4500", "00FF88", "08241C"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_heatmap", name: "Typing Heatmap & Overdrive", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Live CPU/GPU thermal map with WPM convection glow and white-hot overdrive", palette_hex: &["00A8FF", "00FF66", "FFD700", "FF2200"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_synth_wave", name: "Reactive Synthwave Horizon", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Scrolling Outrun horizon with pulsing sunset sun and inverted cyan shockwaves", palette_hex: &["FF007F", "7A00FF", "00FFFF", "FFE600"], motion: MotionType::Wave, speed: 1.0 },
     ThemeDef { id: "controller_hud", name: "8BitDo Ultimate 2 Controller HUD", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Dual Fire Ring thumbstick vector fields, LT/RT trigger afterburners, and A/B/X/Y color ripples", palette_hex: &["00F0FF", "FF00D0", "00FF3C", "FF1928"], motion: MotionType::Wave, speed: 1.0 },
+    // 20 new reactive touch themes
+    ThemeDef { id: "key_tesla_arc", name: "Tesla Arc & Chain Lightning", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Jagged ionized lightning bolts jumping between consecutive pressed keys", palette_hex: &["00E5FF", "8B5CF6", "FFFFFF", "071026"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_constellation", name: "Starlight Constellation Web", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Pressed keys ignite starlight nodes linked by glowing celestial lines", palette_hex: &["E2F1FF", "60A5FA", "FDE68A", "060C1E"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_fluid_pond", name: "Koi Pond 2D Wave Pool", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Real 2D wave-equation pool with edge reflections and shimmering water caustics", palette_hex: &["00D4FF", "0EA5E9", "7CF9D8", "041828"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_wildfire", name: "Wildfire Ember Spread", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Cellular wildfire spreading organically across neighboring keys from every strike", palette_hex: &["FF1E00", "FF7A00", "FFE033", "1A0602"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_frost_shatter", name: "Cryo Frost Shatter", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Diamond ice-fracture shockwaves leaving slow-thawing crystalline frost trails", palette_hex: &["B8F2FF", "38BDF8", "FFFFFF", "071A2B"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_prism_refract", name: "Chromatic Prism Refraction", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "RGB dispersion rings splitting at different speeds for chromatic prism separation", palette_hex: &["FF1744", "00E676", "2979FF", "FFFFFF"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_matrix_rain", name: "Digital Matrix Rain", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Cascading phosphor-green code streams spawned and accelerated by keystrokes", palette_hex: &["00FF41", "008F11", "CCFFCC", "021406"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_sonar_ping", name: "Deep Abyss Sonar Ping", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Sweeping nautical sonar rings with phosphor echoes and edge rebounds", palette_hex: &["00FF9D", "00B8D4", "B2FF59", "031514"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_portal_warp", name: "Dual Portal Singularity", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Alternating blue and orange portals with swirling rims and live energy tether", palette_hex: &["00A8FF", "FF7A00", "E6F7FF", "0B1220"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_fireworks", name: "Festival Fireworks Burst", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Radial starburst rockets detonating into multi-ray gravity-drooping glitter", palette_hex: &["FF2E63", "FFD93D", "00F0FF", "0D0820"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_gravity_well", name: "Black Hole Gravity Well", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Inward-pulling amber and violet accretion vortices around pressed keys", palette_hex: &["FF9F1C", "9B5DE5", "FEE440", "080414"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_aurora_ribbon", name: "Polar Aurora Ribbon", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Vertical northern-lights curtains perturbed by keystrokes and typing speed", palette_hex: &["00F5A0", "00D9F5", "9B5DE5", "061322"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_cyber_glitch", name: "Cyberpunk Glitch Matrix", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Horizontal scanline tears, RGB channel jitter, and WPM-scaled neon data bursts", palette_hex: &["FF007F", "00F0FF", "FCE803", "100824"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_sakura_wind", name: "Sakura Petal Breeze", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Drifting pink and ivory blossom petals blown diagonally across twilight indigo", palette_hex: &["FF85A1", "FFC2D1", "FFFFFF", "1A1030"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_magma_fissure", name: "Volcanic Magma Fissure", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Diagonal glowing lava cracks splitting dark basalt crust on every impact", palette_hex: &["FF2200", "FF8800", "FFE85A", "180A08"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_biolum_tide", name: "Bioluminescent Ocean Tide", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Electric turquoise plankton swirls lighting up wherever fingers touch", palette_hex: &["00F5D4", "00BBF9", "6C63FF", "041224"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_radar_sweep", name: "Tactical Radar Lock", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Sweeping radar beam illuminating persistent target blips dropped by keypresses", palette_hex: &["22FF66", "00C853", "E8FFE8", "04140A"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_plasma_coil", name: "Harmonic Plasma Interference", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Standing sine plasma interference warped live by pressed key coordinates", palette_hex: &["FF00CC", "00F0FF", "8A2BE2", "FFE600"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_arcade_bomber", name: "Retro Arcade Blast Grid", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Cardinal 8-bit cross-axis blast waves with gold-crimson core flashes", palette_hex: &["FFD600", "FF3D00", "00E5FF", "180C24"], motion: MotionType::Wave, speed: 1.0 },
+    ThemeDef { id: "key_zen_sand", name: "Zen Garden Ink Drop", category: "\u{2328}\u{fe0f} Reactive Keyboard", description: "Soft diffusing jade and sumi-gold watercolor blooms over calm indigo slate", palette_hex: &["5EEAD4", "FCD34D", "CBD5E1", "111827"], motion: MotionType::Wave, speed: 1.0 },
 ];
 
-fn add_color(a: Color, b: Color) -> Color {
+pub(crate) fn add_color(a: Color, b: Color) -> Color {
     Color::new(
         a.r.saturating_add(b.r),
         a.g.saturating_add(b.g),
@@ -34,7 +56,7 @@ fn add_color(a: Color, b: Color) -> Color {
     )
 }
 
-async fn run_reactive_loop<F>(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>, mut render_key: F)
+pub(crate) async fn run_reactive_loop<F>(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>, mut render_key: F)
 where
     F: FnMut(usize, usize, f64, &ReactiveSnapshot) -> Color,
 {
@@ -88,6 +110,11 @@ where
                     }
                 }
                 fleet.set_zone_led_arrays_reactive(&arrays);
+                let acc1 = kbd[2 * 21 + 5];
+                let acc2 = kbd[2 * 21 + 15];
+                if !acc1.is_black() {
+                    update_controller_rig_palette(acc1, acc2);
+                }
             }
         }
     }
@@ -102,33 +129,54 @@ pub async fn run_reactive_effect(name: &str, cancel: watch::Receiver<bool>, flee
         "key_heatmap" => run_key_heatmap(cancel, fleet).await,
         "key_synth_wave" => run_key_synth_wave(cancel, fleet).await,
         "controller_hud" | "game_generative" => run_controller_hud(cancel, fleet).await,
-        _ => return false,
+        other => return run_extra_reactive_touch(other, cancel, fleet).await,
     }
     true
 }
 
 async fn run_type_follow(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     run_reactive_loop(cancel, fleet, |row, col, t, snap| {
+        let wpm = (snap.keys_per_sec * 0.10).clamp(0.0, 0.35);
         let ambient_h = (0.58 + col as f64 * 0.008 + (t * 0.7 + row as f64 * 0.4).sin() * 0.03).rem_euclid(1.0);
-        let mut base = Color::from_hsv_unit(ambient_h, 0.82, 0.24);
+        let mut base = Color::from_hsv_unit(ambient_h, 0.84, 0.22 + wpm * 0.25);
+        // Multi-node comet ribbon linking consecutive recent presses
+        let rf = row as f64 * 1.35;
+        let cf = col as f64;
+        for pair in snap.recent_trail.windows(2) {
+            let (r0, c0, _, h0) = pair[0];
+            let (r1, c1, ts1, h1) = pair[1];
+            let age = snap.now.duration_since(ts1).as_secs_f64();
+            if age > 1.35 { continue; }
+            let dx = c1 - c0;
+            let dy = (r1 - r0) * 1.35;
+            let len2 = dx * dx + dy * dy;
+            if len2 < 0.05 { continue; }
+            let u = (((cf - c0) * dx + (rf - r0 * 1.35) * dy) / len2).clamp(0.0, 1.0);
+            let dist = (cf - (c0 + u * dx)).hypot(rf - (r0 * 1.35 + u * dy));
+            if dist < 1.15 {
+                let fade = (1.0 - age / 1.35).powf(1.4) * (1.0 - dist / 1.15);
+                let rh = (h0 * (1.0 - u) + h1 * u + age * 0.2).rem_euclid(1.0);
+                base = add_color(base, Color::from_hsv_unit(rh, 0.88, fade * 0.72));
+            }
+        }
         if let Some(lk) = snap.last_key_time {
             let idle_age = snap.now.duration_since(lk).as_secs_f64();
             if idle_age < 4.0 {
-                let dr = (row as f64 - snap.cursor_row) * 1.35;
-                let dc = col as f64 - snap.cursor_col;
+                let dr = rf - snap.cursor_row * 1.35;
+                let dc = cf - snap.cursor_col;
                 let dist = dr.hypot(dc);
-                if dist < 2.8 {
+                if dist < 3.0 {
                     let fade = (1.0 - idle_age / 4.0).max(0.0);
-                    let halo = (1.0 - dist / 2.8).powf(2.0) * fade;
-                    base = add_color(base, Color::from_hsv_unit((t * 0.35).rem_euclid(1.0), 0.75, 0.85 * halo));
+                    let halo = (1.0 - dist / 3.0).powf(1.9) * fade;
+                    base = add_color(base, Color::from_hsv_unit((t * 0.35).rem_euclid(1.0), 0.75, 0.90 * halo));
                 }
             }
         }
         if let Some(lp) = snap.last_press[row][col] {
             let age = snap.now.duration_since(lp).as_secs_f64();
-            if age >= 0.0 && age < 2.8 {
+            if (0.0..2.8).contains(&age) {
                 let norm = age / 2.8;
-                let intensity = (1.0 - norm).powf(1.65);
+                let intensity = (1.0 - norm).powf(1.55);
                 let trail = if age < 0.14 {
                     Color::WHITE.blend(Color::new(0, 255, 230), age / 0.14)
                 } else {
@@ -144,23 +192,29 @@ async fn run_type_follow(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
 async fn run_key_ripple(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     run_reactive_loop(cancel, fleet, |row, col, t, snap| {
         let ambient_h = (0.62 + col as f64 * 0.006 + (t * 0.5).sin() * 0.02).rem_euclid(1.0);
-        let mut out = Color::from_hsv_unit(ambient_h, 0.85, 0.22);
+        let mut out = Color::from_hsv_unit(ambient_h, 0.85, 0.20);
+        let mut overlap = 0.0f64;
         for rp in &snap.ripples {
             let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.5).contains(&age) { continue; }
+            if !(0.0..=1.65).contains(&age) { continue; }
             let dist = ((row as f64 - rp.row) * 1.65).hypot(col as f64 - rp.col);
             let ring_dist = (dist - age * 21.0).abs();
-            if ring_dist < 1.85 {
-                let env = ((ring_dist / 1.85) * (std::f64::consts::PI / 2.0)).cos();
-                let amp = env * env * (1.0 - age / 1.5).powf(1.35);
-                let s = if dist < 1.2 && age < 0.15 { 0.25 } else { 0.92 };
+            if ring_dist < 1.95 {
+                let env = ((ring_dist / 1.95) * (std::f64::consts::PI / 2.0)).cos();
+                let amp = env * env * (1.0 - age / 1.65).powf(1.30);
+                overlap += amp;
+                let s = if dist < 1.2 && age < 0.15 { 0.22 } else { 0.92 };
                 out = add_color(out, Color::from_hsv_unit((rp.hue + dist * 0.035).rem_euclid(1.0), s, amp));
             }
         }
+        // Constructive multi-ring wave interference bloom
+        if overlap > 0.72 {
+            out = add_color(out, Color::WHITE.scale(((overlap - 0.72) * 0.65).clamp(0.0, 0.65)));
+        }
         if let Some(lp) = snap.last_press[row][col] {
             let age = snap.now.duration_since(lp).as_secs_f64();
-            if age >= 0.0 && age < 0.65 {
-                out = add_color(out, Color::from_hsv_unit(snap.key_hue[row][col], 0.5, (1.0 - age / 0.65) * 0.9));
+            if (0.0..0.65).contains(&age) {
+                out = add_color(out, Color::from_hsv_unit(snap.key_hue[row][col], 0.45, (1.0 - age / 0.65) * 0.92));
             }
         }
         out
@@ -169,25 +223,31 @@ async fn run_key_ripple(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
 
 async fn run_key_crosshair(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     run_reactive_loop(cancel, fleet, |row, col, _t, snap| {
-        let mut out = Color::from_hsv_unit((0.76 + row as f64 * 0.02).rem_euclid(1.0), 0.85, 0.22);
+        let mut out = Color::from_hsv_unit((0.76 + row as f64 * 0.02).rem_euclid(1.0), 0.85, 0.20);
+        let mut beam_hits = 0u8;
         for rp in &snap.ripples {
             let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=0.75).contains(&age) { continue; }
+            if !(0.0..=0.80).contains(&age) { continue; }
             let r_idx = rp.row.round() as usize;
             let c_idx = rp.col.round() as usize;
             if row != r_idx && col != c_idx { continue; }
             let dist = if row == r_idx { (col as f64 - rp.col).abs() } else { (row as f64 - rp.row).abs() * 2.2 };
             let beam_pos = age * 34.0;
             if dist <= beam_pos + 1.5 {
-                let tf = (1.0 - (beam_pos - dist) / 10.0).max(0.0) * (1.0 - age / 0.75);
+                let tf = (1.0 - (beam_pos - dist) / 10.5).max(0.0) * (1.0 - age / 0.80);
                 if tf > 0.0 {
-                    out = add_color(out, Color::from_hsv_unit((rp.hue + 0.12).rem_euclid(1.0), 0.85, (tf * 1.2).min(1.0)));
+                    beam_hits = beam_hits.saturating_add(1);
+                    out = add_color(out, Color::from_hsv_unit((rp.hue + 0.12).rem_euclid(1.0), 0.85, (tf * 1.25).min(1.0)));
                 }
             }
         }
+        // Bright flare node where two orthogonal laser beams intersect
+        if beam_hits >= 2 {
+            out = add_color(out, Color::new(255, 250, 225).scale(0.65));
+        }
         if let Some(lp) = snap.last_press[row][col] {
             let age = snap.now.duration_since(lp).as_secs_f64();
-            if age >= 0.0 && age < 0.9 {
+            if (0.0..0.9).contains(&age) {
                 let f = 1.0 - age / 0.9;
                 out = add_color(out, Color::new((255.0 * f) as u8, (240.0 * f) as u8, (255.0 * f) as u8));
             }
@@ -198,24 +258,29 @@ async fn run_key_crosshair(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
 
 async fn run_key_supernova(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     run_reactive_loop(cancel, fleet, |row, col, _t, snap| {
-        let mut out = Color::from_hsv_unit(0.45 + row as f64 * 0.015, 0.85, 0.22);
+        let mut out = Color::from_hsv_unit(0.45 + row as f64 * 0.015, 0.85, 0.20);
         for rp in &snap.ripples {
             let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.4).contains(&age) { continue; }
+            if !(0.0..=1.55).contains(&age) { continue; }
             let dr = row as f64 - rp.row;
             let dc = col as f64 - rp.col;
             let dist = dr.hypot(dc);
-            if dist < 2.3 && age < 0.55 {
-                let burst = (1.0 - dist / 2.3) * (1.0 - age / 0.55);
-                out = add_color(out, Color::from_hsv_unit(rp.hue, 0.65, burst));
+            if dist < 2.6 && age < 0.60 {
+                let burst = (1.0 - dist / 2.6) * (1.0 - age / 0.60);
+                out = add_color(out, Color::from_hsv_unit(rp.hue, 0.55, burst * 1.1));
             }
             if dc.abs() <= 1.0 && row as f64 >= rp.row {
-                let drop_dist = (row as f64 - (rp.row + age * 7.5)).abs();
+                let drop_dist = (row as f64 - (rp.row + age * 7.8)).abs();
                 if drop_dist < 1.6 {
-                    let mut ember = (1.0 - drop_dist / 1.6) * (1.0 - age / 1.4);
-                    if dc.abs() > 0.5 { ember *= 0.55; }
+                    let mut ember = (1.0 - drop_dist / 1.6) * (1.0 - age / 1.55);
+                    if dc.abs() > 0.5 { ember *= 0.58; }
                     out = add_color(out, Color::from_hsv_unit((rp.hue + 0.08).rem_euclid(1.0), 0.9, ember));
                 }
+            }
+            // Bottom-row ember bounce splatter when falling streak hits row 5
+            if row == 5 && (0.45..=1.45).contains(&age) && dc.abs() < 2.6 {
+                let splash = (1.0 - dc.abs() / 2.6) * (1.0 - (age - 0.45) / 1.0);
+                out = add_color(out, Color::from_hsv_unit((rp.hue + 0.05).rem_euclid(1.0), 0.72, splash * 0.75));
             }
         }
         out
@@ -246,22 +311,24 @@ async fn run_key_heatmap(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
         }
         let u = col as f64 / 20.0;
         let col_mix = u * u * (3.0 - 2.0 * u);
-        let row_warmth = (1.0 - row as f64 / 5.0) * 1.6;
+        let row_warmth = (1.0 - row as f64 / 5.0) * 1.8;
         let shimmer = (t * 1.4 + col as f64 * 0.28 + row as f64 * 0.45).sin() * 0.75;
         let base_temp = smooth_cpu * (1.0 - col_mix) + smooth_gpu * col_mix + row_warmth + shimmer;
 
-        let kh = snap.heat[row][col];
-        let sb = (snap.keys_per_sec * 0.08).min(1.0);
-        let eff_temp = base_temp + kh * 34.0 + sb * 6.0;
+        // Rising convection heat from warm keys below
+        let below_heat = if row < 5 { snap.heat[row + 1][col] * 0.42 } else { 0.0 };
+        let kh = (snap.heat[row][col] + below_heat).clamp(0.0, 1.0);
+        let sb = (snap.keys_per_sec * 0.11).min(1.0);
+        let eff_temp = base_temp + kh * 36.0 + sb * 8.0;
         let (base_col, _) = continuous_thermal_rgb(eff_temp);
         let hw_norm = ((base_temp - 36.0) / 48.0).clamp(0.0, 1.0);
         if kh < 0.015 {
-            base_col.scale((0.50 + hw_norm * 0.32 + sb * 0.12).min(1.0))
+            base_col.scale((0.50 + hw_norm * 0.32 + sb * 0.14).min(1.0))
         } else {
             let mut out = base_col.scale((0.62 + hw_norm * 0.20 + kh * 0.38).min(1.0));
-            if kh > 0.65 {
-                let glow = (((kh - 0.65) / 0.35) * 0.70).min(0.70);
-                out = out.blend(Color::new(255, 240, 195), glow);
+            if kh > 0.60 {
+                let glow = (((kh - 0.60) / 0.40) * 0.78).min(0.78);
+                out = out.blend(Color::new(255, 245, 210), glow);
             }
             out
         }
@@ -270,24 +337,41 @@ async fn run_key_heatmap(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
 
 async fn run_key_synth_wave(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     run_reactive_loop(cancel, fleet, |row, col, t, snap| {
-        let wave = (col as f64 * 0.22 - t * 1.8 + row as f64 * 0.35).sin();
-        let mut out = Color::from_hsv_unit((0.82 + wave * 0.10).rem_euclid(1.0), 0.88, 0.42);
+        let cf = col as f64;
+        let rf = row as f64;
+        let wpm = (snap.keys_per_sec * 0.12).clamp(0.0, 1.0);
+        let mut out = if row <= 2 {
+            // Pulsing Outrun sunset sky and horizon sun
+            let sun_d = (cf - 10.0).hypot(rf - 1.5);
+            if sun_d < 3.2 + wpm * 0.9 {
+                let stripe = if row == 2 && ((t * 2.5).sin() > 0.3) { 0.68 } else { 1.0 };
+                Color::new(255, 225, 45).blend(Color::new(255, 0, 128), (rf / 2.2).clamp(0.0, 1.0)).scale(0.62 * stripe + wpm * 0.22)
+            } else {
+                let wave = (cf * 0.22 - t * 1.8 + rf * 0.35).sin();
+                Color::from_hsv_unit((0.82 + wave * 0.08).rem_euclid(1.0), 0.90, 0.32)
+            }
+        } else {
+            // Scrolling perspective grid lines accelerated by typing
+            let grid_z = (rf - 2.0) * 1.6 - t * (2.2 + wpm * 3.0);
+            let h_line = (0.5 + 0.5 * (grid_z * 2.4).sin()).powf(3.0);
+            Color::new(22, 6, 48).blend(Color::new(255, 0, 165), h_line * 0.55)
+        };
         for rp in &snap.ripples {
             let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.2).contains(&age) { continue; }
-            let dist = ((row as f64 - rp.row) * 1.6).hypot(col as f64 - rp.col);
-            let ring_diff = (dist - age * 19.0).abs();
-            if ring_diff < 1.7 {
-                let env = 1.0 - ring_diff / 1.7;
-                let fade = 1.0 - age / 1.2;
+            if !(0.0..=1.3).contains(&age) { continue; }
+            let dist = ((rf - rp.row) * 1.6).hypot(cf - rp.col);
+            let ring_diff = (dist - age * 19.5).abs();
+            if ring_diff < 1.8 {
+                let env = 1.0 - ring_diff / 1.8;
+                let fade = 1.0 - age / 1.3;
                 let inv_col = Color::from_hsv_unit(0.50 + dist * 0.02, 0.9, env * fade);
-                out = out.blend(Color::new(0, 255, 255), env * fade * 0.85);
+                out = out.blend(Color::new(0, 255, 255), env * fade * 0.88);
                 out = add_color(out, inv_col.scale(0.5));
             }
         }
         if let Some(lp) = snap.last_press[row][col] {
             let age = snap.now.duration_since(lp).as_secs_f64();
-            if age >= 0.0 && age < 0.8 {
+            if (0.0..0.8).contains(&age) {
                 out = out.blend(Color::new(255, 255, 180), (1.0 - age / 0.8).powf(1.5));
             }
         }
@@ -855,6 +939,8 @@ mod tests {
             key_hue: [[0.0; 21]; 6],
             heat: [[0.0; 21]; 6],
             ripples: Vec::new(),
+            recent_trail: Vec::new(),
+            press_count: 0,
             cursor_row: 2.5,
             cursor_col: 9.5,
             last_key_time: None,
@@ -921,5 +1007,12 @@ mod tests {
         };
         let (kbd_on, _, _) = render_game_mechanics_frame(&th, &inp, &snap, &screen_on, &wh, &whue, 0.0, 1.0);
         assert!(kbd_on[2 * 21 + 10].g > kbd_off[2 * 21 + 10].g + 60, "live emerald screen should shift mid-matrix green strongly");
+    }
+
+    #[test]
+    fn reactive_themes_includes_all_27_entries() {
+        assert_eq!(REACTIVE_THEMES.len(), 27);
+        assert!(REACTIVE_THEMES.iter().any(|t| t.id == "key_tesla_arc"));
+        assert!(REACTIVE_THEMES.iter().any(|t| t.id == "key_zen_sand"));
     }
 }

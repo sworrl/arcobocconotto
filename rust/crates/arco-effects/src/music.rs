@@ -19,8 +19,170 @@ const WATERFALL_ROWS: usize = 6 * WATERFALL_SUB + 12;
 
 static SMOOTH_PAL: LazyLock<Mutex<(Vec<[f64; 3]>, Instant)>> =
     LazyLock::new(|| Mutex::new((Vec::new(), Instant::now())));
+static SMOOTH_SPEC: LazyLock<Mutex<(Vec<[f64; 3]>, Instant)>> =
+    LazyLock::new(|| Mutex::new((Vec::new(), Instant::now())));
 static LAST_CTRL_PUSH: LazyLock<Mutex<Instant>> =
     LazyLock::new(|| Mutex::new(Instant::now() - Duration::from_secs(1)));
+
+#[derive(Clone, Copy)]
+pub struct SpectrumColorFrame {
+    pub col_base: [Color; 20],
+    pub col_top: [Color; 20],
+    pub highlight: Color,
+    pub pal: [Color; 4],
+}
+
+fn derive_bright_highlight(pal: &[Color]) -> Color {
+    let mut best = (0.0f64, Color::new(255, 230, 120));
+    for c in pal.iter().take(3) {
+        let (_, s, v) = c.to_hsv_unit();
+        let score = s * 0.65 + v * 0.35;
+        if score > best.0 {
+            best = (score, *c);
+        }
+    }
+    let (h, s, v) = best.1.to_hsv_unit();
+    Color::from_hsv_unit(h, s.clamp(0.45, 1.0), v.max(0.94))
+}
+
+fn get_live_spectrum_colors(fallback: &[Color]) -> SpectrumColorFrame {
+    let meta = get_global_track_metadata();
+    let fresh = meta.last_update.map(|u| (Utc::now() - u).num_hours() < 6).unwrap_or(false);
+
+    let mut pal_vec = fallback.to_vec();
+    if fresh && meta.palette.len() >= 2 {
+        for (i, hex) in meta.palette.iter().enumerate() {
+            if i >= pal_vec.len() { break; }
+            pal_vec[i] = Color::from_hex(hex, fallback[i]);
+        }
+    }
+    let pal: [Color; 4] = std::array::from_fn(|i| pal_vec.get(i).copied().unwrap_or(fallback[i % fallback.len()]));
+    let highlight = if fresh && !meta.highlight_hex.is_empty() {
+        Color::from_hex(&meta.highlight_hex, derive_bright_highlight(&pal))
+    } else {
+        derive_bright_highlight(&pal)
+    };
+
+    let mut target_base = [Color::BLACK; 20];
+    let mut target_top = [Color::BLACK; 20];
+    if fresh && meta.spectrum_cols.len() == 20 {
+        for c in 0..20 {
+            let b = Color::from_hex(&meta.spectrum_cols[c], pal[(c * 3) / 20]);
+            let t = meta
+                .spectrum_top_cols
+                .get(c)
+                .map(|h| Color::from_hex(h, b.blend(highlight, 0.45)))
+                .unwrap_or_else(|| b.blend(highlight, 0.45));
+            target_base[c] = b;
+            target_top[c] = t;
+        }
+    } else {
+        for c in 0..20 {
+            let u = c as f64 / 19.0;
+            let b = if u < 0.5 {
+                pal[0].blend(pal[1], u * 2.0)
+            } else {
+                pal[1].blend(pal[2], (u - 0.5) * 2.0)
+            };
+            target_base[c] = b;
+            target_top[c] = b.blend(highlight, 0.55);
+        }
+    }
+
+    // Smoothly crossfade 20 base + 20 top + 1 highlight + 4 palette colors over ~0.85s
+    let mut raw_tgt: Vec<Color> = Vec::with_capacity(45);
+    raw_tgt.extend_from_slice(&target_base);
+    raw_tgt.extend_from_slice(&target_top);
+    raw_tgt.push(highlight);
+    raw_tgt.extend_from_slice(&pal);
+
+    let smoothed: Vec<Color> = {
+        let mut guard = SMOOTH_SPEC.lock().unwrap();
+        let now = Instant::now();
+        let dt = now.duration_since(guard.1).as_secs_f64();
+        guard.1 = now;
+        if guard.0.len() != raw_tgt.len() || dt > 5.0 {
+            guard.0 = raw_tgt.iter().map(|c| [c.r as f64, c.g as f64, c.b as f64]).collect();
+            raw_tgt
+        } else {
+            let alpha = 1.0 - (-dt / 0.85).exp();
+            raw_tgt
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    guard.0[i][0] += (c.r as f64 - guard.0[i][0]) * alpha;
+                    guard.0[i][1] += (c.g as f64 - guard.0[i][1]) * alpha;
+                    guard.0[i][2] += (c.b as f64 - guard.0[i][2]) * alpha;
+                    Color::new(
+                        guard.0[i][0].round().clamp(0.0, 255.0) as u8,
+                        guard.0[i][1].round().clamp(0.0, 255.0) as u8,
+                        guard.0[i][2].round().clamp(0.0, 255.0) as u8,
+                    )
+                })
+                .collect()
+        }
+    };
+
+    let mut col_base = [Color::BLACK; 20];
+    let mut col_top = [Color::BLACK; 20];
+    col_base.copy_from_slice(&smoothed[0..20]);
+    col_top.copy_from_slice(&smoothed[20..40]);
+    let hi = smoothed[40];
+    let sm_pal = [smoothed[41], smoothed[42], smoothed[43], smoothed[44]];
+    SpectrumColorFrame { col_base, col_top, highlight: hi, pal: sm_pal }
+}
+
+fn render_music_spectrum_frame(
+    s: MusicSample,
+    bar_heights: &[f64; 21],
+    peaks: &[f64; 21],
+    sc: &SpectrumColorFrame,
+    standby: f64,
+) -> Vec<Color> {
+    let mut kbuf = vec![Color::BLACK; 126];
+    for col in 0..21usize {
+        let ci = col.min(19);
+        let col_ratio = ci as f64 / 19.0;
+        let col_base = sc.col_base[ci];
+        let col_top = sc.col_top[ci];
+        let bar_h = bar_heights[col];
+        let kick_rip = (0.5 + 0.5 * (col_ratio * std::f64::consts::PI * 2.0 - standby * 1.4).sin()) * s.kick;
+        for row in 0..6usize {
+            let from_bot = (5 - row) as f64;
+            let idx = row * 21 + col;
+            if !s.active {
+                if row == 5 {
+                    kbuf[idx] = col_base.scale(0.08 + 0.06 * (0.5 + 0.5 * (standby - col_ratio * 3.5).sin()));
+                }
+                continue;
+            }
+            let mut c = if row == 5 {
+                col_base.scale(0.06 + s.level * 0.05 + kick_rip * 0.07)
+            } else {
+                Color::BLACK
+            };
+            if bar_h > from_bot {
+                let fill = clamp01(bar_h - from_bot).powf(1.30);
+                // Vertical gradient from cover column base up to bright cover column top (never dark pal[3]).
+                let mut bar_c = col_base.blend(col_top, (from_bot / 5.0).powf(1.15));
+                if bar_h - from_bot < 0.85 {
+                    bar_c = bar_c.blend(sc.highlight, (0.45 + s.beat * 0.35) * fill);
+                }
+                c = c.blend(bar_c, fill);
+            }
+            if peaks[col] > 0.35 {
+                let cd = (peaks[col] - (from_bot + 0.5)).abs();
+                if cd < 0.50 {
+                    let w = (-(cd * cd) / 0.08).exp().max(1.0 - cd / 0.50);
+                    let cap_c = sc.highlight.blend(col_top, 0.30).blend(Color::WHITE, 0.25);
+                    c = c.blend(cap_c, w * 0.96);
+                }
+            }
+            kbuf[idx] = c;
+        }
+    }
+    kbuf
+}
 
 #[derive(Clone, Copy)]
 struct MusicSample {
@@ -187,14 +349,21 @@ fn get_live_music_palette(fallback: &[Color]) -> Vec<Color> {
         .collect()
 }
 
-fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSample, now: Instant) -> HashMap<usize, Vec<Color>> {
+fn sync_peripherals_with_highlight(
+    fleet: &Fleet,
+    kbuf: Vec<Color>,
+    pal: &[Color],
+    highlight: Color,
+    s: MusicSample,
+    now: Instant,
+) -> HashMap<usize, Vec<Color>> {
     {
         let mut last = LAST_CTRL_PUSH.lock().unwrap();
         if now.duration_since(*last) > Duration::from_millis(110) || s.beat > 0.55 {
             *last = now;
             let (mut primary, mut secondary) = (pal[0], pal[1.min(pal.len() - 1)]);
-            if pal.len() >= 3 && s.kick > 0.45 {
-                primary = pal[0].blend(pal[2], clamp01(s.kick));
+            if s.kick > 0.45 {
+                primary = pal[0].blend(highlight, clamp01(s.kick * 0.85));
             }
             if !s.active {
                 primary = primary.scale(0.35);
@@ -226,7 +395,7 @@ fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSamp
                     if s.active {
                         let mut col = c1.scale(0.10).blend(c1.blend(c2, u), clamp01(fill * 1.35));
                         if s.kick > 0.45 && u < 0.35 {
-                            col = col.blend(Color::new(255, 245, 255), s.kick * 0.45);
+                            col = col.blend(highlight, s.kick * 0.55);
                         }
                         col
                     } else {
@@ -239,10 +408,9 @@ fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSamp
                         (s.bass, s.kick)
                     };
                     let c_base = if zi == 10 && pal.len() >= 2 { pal[1] } else { pal[0] };
-                    let c_peak = pal[2.min(pal.len() - 1)];
                     if s.active {
                         let amp = clamp01(0.12 + bval * 0.88 + hit * 0.45);
-                        c_base.scale(amp).blend(c_peak, clamp01(hit * 0.75 * (1.0 - u * 0.4)))
+                        c_base.scale(amp).blend(highlight, clamp01(hit * 0.75 * (1.0 - u * 0.4)))
                     } else {
                         c_base.scale(0.16)
                     }
@@ -259,7 +427,7 @@ fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSamp
                     let c = pal[(zi - 5) % pal.len()];
                     if s.active {
                         let amp = clamp01(0.18 + s.level * 0.68 + s.snare * 0.45 + s.beat * 0.25);
-                        c.scale(amp).blend(Color::WHITE, clamp01(s.beat * 0.30))
+                        c.scale(amp).blend(highlight, clamp01(s.beat * 0.35))
                     } else {
                         c.scale(0.16)
                     }
@@ -271,7 +439,7 @@ fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSamp
                         let bri = clamp01(0.14 + bv * 0.75 + s.beat * 0.35);
                         c.blend(c2, phase)
                             .scale(bri)
-                            .blend(Color::WHITE, clamp01(s.hihat * 0.35 * phase))
+                            .blend(highlight, clamp01(s.hihat * 0.42 * phase))
                     } else {
                         c.blend(c2, phase).scale(0.14)
                     }
@@ -281,6 +449,11 @@ fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSamp
         zone_arrays.insert(zi, buf);
     }
     zone_arrays
+}
+
+fn sync_peripherals(fleet: &Fleet, kbuf: Vec<Color>, pal: &[Color], s: MusicSample, now: Instant) -> HashMap<usize, Vec<Color>> {
+    let hi = derive_bright_highlight(pal);
+    sync_peripherals_with_highlight(fleet, kbuf, pal, hi, s, now)
 }
 
 fn theme_palette(idx: usize) -> Vec<Color> {
@@ -366,7 +539,7 @@ async fn run_music_spectrum(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
             _ = ticker.tick() => {
                 let now = Instant::now();
                 let s = sample_music_frame();
-                let pal = get_live_music_palette(&def_pal);
+                let sc = get_live_spectrum_colors(&def_pal);
                 standby += 0.045;
                 let mut bar_heights = [0.0f64; 21];
                 for col in 0..21usize {
@@ -377,51 +550,10 @@ async fn run_music_spectrum(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
                         0.0
                     };
                 }
-                step_gravity_peaks(&bar_heights, &mut peaks, &mut peak_vel, &mut peak_hold, now, dt, 160, 13.5);
+                step_gravity_peaks(&bar_heights, &mut peaks, &mut peak_vel, &mut peak_hold, now, dt, 170, 12.5);
 
-                let mut kbuf = vec![Color::BLACK; 126];
-                for col in 0..21usize {
-                    let col_ratio = col.min(19) as f64 / 19.0;
-                    let col_tint = if col_ratio < 0.5 {
-                        pal[0].blend(pal[1], col_ratio * 2.0)
-                    } else {
-                        pal[1].blend(pal[2], (col_ratio - 0.5) * 2.0)
-                    };
-                    let top_tint = pal[3.min(pal.len() - 1)];
-                    let bar_h = bar_heights[col];
-                    for row in 0..6usize {
-                        let from_bot = (5 - row) as f64;
-                        let idx = row * 21 + col;
-                        if !s.active {
-                            if row == 5 {
-                                kbuf[idx] = col_tint.scale(0.07 + 0.05 * (0.5 + 0.5 * (standby - col_ratio * 3.5).sin()));
-                            }
-                            continue;
-                        }
-                        let mut c = if row == 5 {
-                            col_tint.scale(0.03 + s.level * 0.04)
-                        } else {
-                            Color::BLACK
-                        };
-                        if bar_h > from_bot {
-                            let fill = clamp01(bar_h - from_bot).powf(1.35);
-                            let mut bar_c = col_tint.blend(top_tint, (from_bot / 5.0).powf(1.25));
-                            if bar_h - from_bot < 0.85 {
-                                bar_c = bar_c.blend(Color::WHITE, (0.28 + s.beat * 0.35) * fill);
-                            }
-                            c = c.blend(bar_c, fill);
-                        }
-                        if peaks[col] > 0.35 {
-                            let cd = (peaks[col] - (from_bot + 0.5)).abs();
-                            if cd < 0.50 {
-                                let w = (-(cd * cd) / 0.08).exp().max(1.0 - cd / 0.50);
-                                c = c.blend(top_tint.blend(Color::WHITE, 0.72), w * 0.95);
-                            }
-                        }
-                        kbuf[idx] = c;
-                    }
-                }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let kbuf = render_music_spectrum_frame(s, &bar_heights, &peaks, &sc, standby);
+                let zones = sync_peripherals_with_highlight(&fleet, kbuf, &sc.pal, sc.highlight, s, now);
                 fleet.set_zone_led_arrays_reactive(&zones);
             }
         }
@@ -445,7 +577,7 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
             _ = ticker.tick() => {
                 let now = Instant::now();
                 let s = sample_music_frame();
-                let pal = get_live_music_palette(&def_pal);
+                let sc = get_live_spectrum_colors(&def_pal);
                 t += MUSIC_INTERVAL_MS as f64 / 1000.0;
 
                 let step_rate = if s.active {
@@ -510,13 +642,9 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
 
                 let mut kbuf = vec![Color::BLACK; 126];
                 for col in 0..21usize {
-                    let cf = col.min(19) as f64 / 19.0;
-                    let base_c = if cf < 0.5 {
-                        pal[0].blend(pal[1], cf * 2.0)
-                    } else {
-                        pal[1].blend(pal[2], (cf - 0.5) * 2.0)
-                    };
-                    let foam_c = pal[3.min(pal.len() - 1)];
+                    let ci = col.min(19);
+                    let base_c = sc.col_base[ci];
+                    let foam_c = sc.col_top[ci].blend(sc.highlight, 0.50);
 
                     for row in 0..6usize {
                         let center = row * WATERFALL_SUB + 4;
@@ -554,7 +682,7 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                         kbuf[row * 21 + col] = px;
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let zones = sync_peripherals_with_highlight(&fleet, kbuf, &sc.pal, sc.highlight, s, now);
                 fleet.set_zone_led_arrays_reactive(&zones);
             }
         }
@@ -1135,5 +1263,53 @@ async fn run_music_strobe_rave(mut cancel: watch::Receiver<bool>, fleet: Arc<Fle
                 fleet.set_zone_led_arrays_reactive(&zones);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn music_spectrum_uses_20_column_album_art_without_dark_top_fade() {
+        let mut col_base = [Color::BLACK; 20];
+        let mut col_top = [Color::BLACK; 20];
+        for c in 0..20 {
+            if c < 10 {
+                col_base[c] = Color::new(250, 40, 40);
+                col_top[c] = Color::new(255, 190, 40);
+            } else {
+                col_base[c] = Color::new(25, 190, 255);
+                col_top[c] = Color::new(140, 240, 255);
+            }
+        }
+        let sc = SpectrumColorFrame {
+            col_base,
+            col_top,
+            highlight: Color::new(255, 220, 60),
+            pal: [Color::new(250, 40, 40), Color::new(25, 190, 255), Color::new(255, 220, 60), Color::new(16, 24, 40)],
+        };
+        let s = MusicSample {
+            level: 0.9,
+            beat: 0.7,
+            kick: 0.6,
+            snare: 0.4,
+            hihat: 0.3,
+            bass: 0.8,
+            mid: 0.7,
+            high: 0.6,
+            bands: [0.9; 8],
+            bands20: [0.95; 20],
+            active: true,
+        };
+        let heights = [6.0; 21];
+        let peaks = [5.8; 21];
+        let frame = render_music_spectrum_frame(s, &heights, &peaks, &sc, 0.5);
+        assert_eq!(frame.len(), 126);
+        let left_top = frame[0];
+        let right_top = frame[19];
+        assert!(left_top.r > 180 && left_top.g > 120, "left top must stay bright warm cover hue: {:?}", left_top);
+        assert!(right_top.b > 180 && right_top.g > 160, "right top must stay bright cyan cover hue: {:?}", right_top);
+        assert_ne!(frame[5 * 21], frame[5 * 21 + 19], "bottom row must keep distinct 20-col cover hues");
     }
 }

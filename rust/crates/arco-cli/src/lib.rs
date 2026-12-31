@@ -170,7 +170,7 @@ Usage:
   rgbctl list                            List all registered effects and themes
   rgbctl status                          Show full rig status (hardware, weather, game, music)
   rgbctl notify [color] [--style S] [--zones Z] [--duration MS]
-  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme]
+  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme|cache]
   rgbctl weather [status|alert|clear]
   rgbctl games [list|scan|preview|roms|screen]
   rgbctl areas                           Show keyboard, exhaust, and 8BitDo controller status
@@ -514,6 +514,16 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                 return Ok(());
             }
             let sub = args[1].to_lowercase();
+            if sub == "cache" {
+                let action = args.get(2).map(|s| s.to_lowercase()).unwrap_or_else(|| "status".to_string());
+                let (_, body) = if action == "clear" {
+                    call_api(&cfg, "POST", "/api/music/cache/clear", None).await?
+                } else {
+                    call_api(&cfg, "GET", "/api/music/cache", None).await?
+                };
+                print_pretty_json(&body);
+                return Ok(());
+            }
             let p = match sub.as_str() {
                 "source" | "src" if args.len() > 2 => json!({"capture_source": args[2].to_lowercase()}),
                 "device" | "dev" if args.len() > 2 => json!({"preferred_device_name": args[2..].join(" ")}),

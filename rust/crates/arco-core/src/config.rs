@@ -278,6 +278,14 @@ pub struct TrackMetadata {
     pub album_art_url: String,
     #[serde(default)]
     pub palette: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub highlight_hex: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectrum_cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectrum_top_cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub art_source: String,
     #[serde(default)]
     pub style_hint: String,
     #[serde(default)]

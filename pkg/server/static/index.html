@@ -996,6 +996,7 @@ let romSystemsData = [];
 let romSearchTimer = null;
 let musicAutoEnabled = true;
 let musicAutoGainEnabled = true;
+let lastSpectrumColors = [];
 let kbdSleepEnabled = true;
 let ctlWakeOnInput = true;
 let ctlExhaustBoost = true;
@@ -1098,7 +1099,7 @@ function connectWebSocket() {
     try {
       const msg = JSON.parse(evt.data);
       if (msg.type === 'audio_spectrum' && msg.payload) {
-        updateSpectrumBars(msg.payload.bands20 || msg.payload.bands);
+        updateSpectrumBars(msg.payload.bands20 || msg.payload.bands, lastSpectrumColors);
       } else if (msg.type === 'status_change' || msg.type === 'track_changed' || msg.type === 'weather_update' || msg.type === 'weather_alert') {
         refresh();
       }
@@ -1106,11 +1107,12 @@ function connectWebSocket() {
   };
 }
 
-function updateSpectrumBars(bands) {
+function updateSpectrumBars(bands, colColors) {
   if (!Array.isArray(bands) || bands.length === 0) return;
   const bars = document.querySelectorAll('#musicSpectrumBars .ms-bar');
   const maxSrc = Math.max(1, bands.length - 1);
   const maxDst = Math.max(1, bars.length - 1);
+  const colors = Array.isArray(colColors) && colColors.length > 0 ? colColors : null;
   bars.forEach((el, idx) => {
     let raw = 0;
     if (bands.length === bars.length) {
@@ -1124,6 +1126,13 @@ function updateSpectrumBars(bands) {
     }
     const v = Math.max(0.08, Math.min(1.0, raw));
     el.style.height = Math.round(v * 100) + '%';
+    if (colors) {
+      const ci = Math.min(colors.length - 1, Math.round((idx / maxDst) * (colors.length - 1)));
+      const hx = String(colors[ci] || '').replace(/^#/, '');
+      if (/^[0-9a-fA-F]{6}$/.test(hx)) {
+        el.style.background = '#' + hx;
+      }
+    }
   });
 }
 
@@ -2091,12 +2100,24 @@ function renderMusicUI(m) {
     bpmBadge.textContent = bpm > 0 ? `BPM: ${Math.round(bpm)}` : 'BPM: --';
   }
 
-  updateSpectrumBars(rich.bands20 || tel.bands20 || rich.bands || tel.bands || []);
+  const specCols = (media.spectrum_cols && media.spectrum_cols.length === 20)
+    ? media.spectrum_cols
+    : ((tr.spectrum_cols && tr.spectrum_cols.length === 20) ? tr.spectrum_cols : ((media.palette && media.palette.length ? media.palette : tr.palette) || []));
+  lastSpectrumColors = specCols;
+  updateSpectrumBars(rich.bands20 || tel.bands20 || rich.bands || tel.bands || [], specCols);
 
   const swBox = document.getElementById('musicArtSwatches');
   if (swBox) {
     const pal = (media.palette && media.palette.length ? media.palette : tr.palette) || [];
-    swBox.innerHTML = pal.map(h => `<div style="width:14px;height:14px;border-radius:3px;background:#${esc(h)};border:1px solid rgba(255,255,255,0.3)" title="#${esc(h)}"></div>`).join('');
+    const src = media.art_source || tr.art_source || '';
+    const cs = (m && m.cache_stats) || {};
+    const infoParts = [];
+    if (src) infoParts.push(src);
+    if (typeof cs.cached_tracks === 'number') infoParts.push(`Cached: ${cs.cached_tracks}T/${cs.cached_albums || 0}A`);
+    const infoSpan = infoParts.length
+      ? `<span style="font-size:0.7rem;color:var(--text-muted);margin-left:4px;">${esc(infoParts.join(' | '))}</span>`
+      : '';
+    swBox.innerHTML = pal.map(h => `<div style="width:14px;height:14px;border-radius:3px;background:#${esc(h)};border:1px solid rgba(255,255,255,0.3)" title="#${esc(h)}"></div>`).join('') + infoSpan;
   }
 }
 

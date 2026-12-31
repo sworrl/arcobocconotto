@@ -25,6 +25,8 @@ pub struct ReactiveSnapshot {
     pub key_hue: [[f64; 21]; 6],
     pub heat: [[f64; 21]; 6],
     pub ripples: Vec<RippleEvent>,
+    pub recent_trail: Vec<(f64, f64, Instant, f64)>,
+    pub press_count: u64,
     pub cursor_row: f64,
     pub cursor_col: f64,
     pub last_key_time: Option<Instant>,
@@ -79,6 +81,8 @@ struct KeyTrackerInner {
     heat: [[f64; 21]; 6],
     heat_updated: Instant,
     ripples: Vec<RippleEvent>,
+    recent_trail: Vec<(f64, f64, Instant, f64)>,
+    press_count: u64,
     cursor_row: f64,
     cursor_col: f64,
     target_row: f64,
@@ -97,6 +101,8 @@ impl KeyTrackerInner {
             heat: [[0.0; 21]; 6],
             heat_updated: Instant::now(),
             ripples: Vec::new(),
+            recent_trail: Vec::new(),
+            press_count: 0,
             cursor_row: 2.5,
             cursor_col: 9.5,
             target_row: 2.5,
@@ -133,6 +139,12 @@ impl KeyTrackerInner {
         self.last_key_time = Some(now);
         if is_initial_press {
             self.recent_times.push(now);
+            self.press_count = self.press_count.wrapping_add(1);
+            self.recent_trail.push((*row as f64, avg_col, now, hue));
+            if self.recent_trail.len() > 16 {
+                let drop = self.recent_trail.len() - 16;
+                self.recent_trail.drain(..drop);
+            }
             self.ripples.push(RippleEvent {
                 row: *row as f64,
                 col: avg_col,
@@ -160,6 +172,12 @@ impl KeyTrackerInner {
         self.last_key_time = Some(now);
         if is_initial_press {
             self.recent_times.push(now);
+            self.press_count = self.press_count.wrapping_add(1);
+            self.recent_trail.push((r_clamp, c_clamp, now, hue));
+            if self.recent_trail.len() > 16 {
+                let drop = self.recent_trail.len() - 16;
+                self.recent_trail.drain(..drop);
+            }
             self.ripples.push(RippleEvent {
                 row: r_clamp,
                 col: c_clamp,
@@ -205,6 +223,7 @@ impl KeyTrackerInner {
             self.heat_updated = now;
         }
         self.ripples.retain(|rp| now.duration_since(rp.start).as_secs_f64() < 1.8);
+        self.recent_trail.retain(|(_, _, ts, _)| now.duration_since(*ts).as_secs_f64() < 3.5);
         self.recent_times.retain(|t| now.duration_since(*t).as_secs_f64() < 4.0);
         ReactiveSnapshot {
             now,
@@ -212,6 +231,8 @@ impl KeyTrackerInner {
             key_hue: self.key_hue,
             heat: self.heat,
             ripples: self.ripples.clone(),
+            recent_trail: self.recent_trail.clone(),
+            press_count: self.press_count,
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             last_key_time: self.last_key_time,
