@@ -548,7 +548,7 @@ pub fn extract_palette_from_image_bytes(bytes: &[u8]) -> Option<Vec<String>> {
     extract_album_art_colors_from_bytes(bytes).map(|c| c.palette)
 }
 
-const HTTP_USER_AGENT: &str = "arcobocconotto/3.3.0 (https://github.com/sworrl/arcobocconotto)";
+const HTTP_USER_AGENT: &str = "arcobocconotto/3.4.0 (https://github.com/sworrl/arcobocconotto)";
 
 fn encode_q(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()

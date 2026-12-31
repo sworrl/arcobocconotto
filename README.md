@@ -50,6 +50,9 @@ After install, open `http://127.0.0.1:8000/`. On first visit with no accounts co
 - **165 catalog themes** (`rgbctl list`): 117 animated palettes, 10 game tactical HUDs, 27 reactive typing/gamepad modes, and 13 music theme entries.
 - **12 audio-reactive visualizers** (`music_spectrum`, `music_waterfall`, `music_bass_pulse`, `music_neon_equalizer`, `music_vu_meter`, `music_concert_rhythm`, `music_synthwave_audio`, `music_subwoofer_heat`, `music_frequency_rain`, `music_ambient_swell`, `music_strobe_rave`, `album_art_ambient`).
 - **Dynamic music palette engine**: auto-expands flat/2-tone album covers, supports persistent custom `extra_colors`, blends any catalog theme with live album art, and drives real-time `reactive` / `drift` / `beat_shift` / `static` color motion across all 12 music modes.
+- **Auto-Music underlying dynamic theme adoption**: automatically adopts the live color motion, reactive touch physics, and bespoke Shift/Caps modifiers of whatever theme Auto-Music launches on top of, while preserving pure black FFT troughs.
+- **Bespoke Shift & Caps Lock modifiers**: covers all 204 registered animated, reactive, music, game, and weather themes with 14 spatial transforms, left/right Shift directional sweeps, edge bursts, and Combo Overdrive.
+- **Low-CPU idle & thermal optimization**: adaptive idle frame pacing, frame deduplication, in-memory exhaust telemetry, and relaxed disconnected-bridge probing (~32 MB RAM, ~0.1% total system CPU at idle).
 - **Multi-keyboard and multi-platform output hub**: syncs frames across native USB HID keyboards, universal OpenRGB SDK servers with 2D matrix mapping, Razer Chroma REST SDK, SteelSeries GameSense GG, Linux `/sys/class/leds`, HID LampArray `0x59` detection, and UDP LED strips (WLED DRGB, DDP, Art-Net 4).
 - **Live weather engine** (9 weather modes): solar/lunar ephemeris, atmospheric optics, stormglass forecast, Kp geomagnetic aurora index, lightning flashes, and semaphore/morse display.
 - **Automatic game, emulator, and desktop app tracking**: scans local Steam libraries, RetroArch playlists, ES-DE XML gamelists, and foreground windows, with bespoke reactive themes for installed Steam games, input-mode awareness (`pad`, `kbm`, `hybrid`), 12 mechanics profiles, local Steam `librarycache` artwork palette extraction, and optional live screen color sync.
@@ -108,6 +111,7 @@ Note on ASUS Aura motherboard and ARGB headers: their firmware blanks briefly on
   - `extra_colors`: persistent user hex colors woven across all 20 columns and bar tops on top of album art.
   - `blend_theme` + `blend_theme_mix`: blends any theme from `MUSIC_THEMES` or `ALL_THEMES` with live album art (`0%` to `100%`).
   - `color_motion` (`reactive`, `drift`, `beat_shift`, `static`) + `color_motion_speed` (`0.1..=3.0`): circular ribbon drift, beat-stepped harmonic shifts, and audio-reactive band coloring (bass warms lower columns, snare pulses mid highlights, hi-hat shimmers bar tops).
+  - `auto_adopt_underlying_theme` (default `true`) + `underlying_theme_mix` (default `0.72`): when Auto-Music activates over any non-music dynamic theme (reactive touch, animated, game, weather, or builtin), it adopts that theme's evolving 20-column motion, reactive keypress effects (keeping untouched FFT troughs pure black), and bespoke Shift/Caps modifiers. You can also force adoption manually via `blend_theme: "underlying"`.
 - Supports `auto`, `loopback`, `room_mic`, `line_in`, and `spotify_connect` (BPM-clock synthesis when audio is playing remotely).
 
 ## Per-game reactive themes and live screen color sync
@@ -147,6 +151,7 @@ rgbctl music motion reactive                   # static | drift | beat_shift | r
 rgbctl music speed 1.0                         # 0.1..3.0
 rgbctl music expand on                         # or off
 rgbctl music blend cyberpunk_city 35           # or off
+rgbctl music adopt on 72                       # or off; adopt underlying dynamic theme in Auto-Music
 rgbctl music fusion full                       # full | spectrum_overlay | beat_mechanics | zone_split | off
 rgbctl music fusion_trigger any_audio          # any_audio | media_only
 rgbctl music fusion_mix 52 70 35               # spectrum% beat% palette%
