@@ -136,6 +136,18 @@ fn default_pause_deadband_sec() -> f64 {
     4.0
 }
 
+fn default_color_motion() -> String {
+    "reactive".to_string()
+}
+
+fn default_color_motion_speed() -> f64 {
+    1.0
+}
+
+fn default_blend_theme_mix() -> f64 {
+    0.35
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub capture_source: String,
@@ -147,6 +159,18 @@ pub struct AudioConfig {
     pub auto_gain: bool,
     #[serde(default = "default_pause_deadband_sec")]
     pub pause_deadband_sec: f64,
+    #[serde(default)]
+    pub extra_colors: Vec<String>,
+    #[serde(default = "default_color_motion")]
+    pub color_motion: String,
+    #[serde(default = "default_color_motion_speed")]
+    pub color_motion_speed: f64,
+    #[serde(default = "default_true")]
+    pub auto_expand_palette: bool,
+    #[serde(default)]
+    pub blend_theme: String,
+    #[serde(default = "default_blend_theme_mix")]
+    pub blend_theme_mix: f64,
     pub trigger_mode: String,
     pub selected_theme: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +195,12 @@ impl Default for AudioConfig {
             auto_music_mode: true,
             auto_gain: true,
             pause_deadband_sec: 4.0,
+            extra_colors: Vec::new(),
+            color_motion: default_color_motion(),
+            color_motion_speed: default_color_motion_speed(),
+            auto_expand_palette: true,
+            blend_theme: String::new(),
+            blend_theme_mix: default_blend_theme_mix(),
             trigger_mode: "play".to_string(),
             selected_theme: "music_spectrum".to_string(),
             preferred_device_name: None,
@@ -206,6 +236,35 @@ impl AudioConfig {
             self.pause_deadband_sec = 4.0;
         }
         self.pause_deadband_sec = self.pause_deadband_sec.clamp(0.0, 60.0);
+        let mut norm_extra = Vec::with_capacity(self.extra_colors.len().min(12));
+        for raw in &self.extra_colors {
+            if let Some(c) = crate::Color::try_from_hex(raw) {
+                let hx = c.to_hex();
+                if !norm_extra.contains(&hx) {
+                    norm_extra.push(hx);
+                    if norm_extra.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.extra_colors = norm_extra;
+        self.color_motion = match self.color_motion.trim().to_ascii_lowercase().as_str() {
+            "static" | "drift" | "beat_shift" | "reactive" => {
+                self.color_motion.trim().to_ascii_lowercase()
+            }
+            _ => "reactive".to_string(),
+        };
+        if !self.color_motion_speed.is_finite() || self.color_motion_speed <= 0.0 {
+            self.color_motion_speed = 1.0;
+        }
+        self.color_motion_speed = self.color_motion_speed.clamp(0.1, 3.0);
+        let bt = self.blend_theme.trim().to_ascii_lowercase();
+        self.blend_theme = if bt == "none" || bt == "off" { String::new() } else { bt };
+        if !self.blend_theme_mix.is_finite() {
+            self.blend_theme_mix = 0.35;
+        }
+        self.blend_theme_mix = self.blend_theme_mix.clamp(0.0, 1.0);
         if self.trigger_mode != "open" && self.trigger_mode != "play" {
             self.trigger_mode = "play".to_string();
         }
@@ -306,4 +365,270 @@ pub struct DynamicZoneDescriptor {
     pub is_connected: bool,
     pub device_id: usize,
     pub zone_id: usize,
+}
+
+fn default_openrgb_servers() -> Vec<String> {
+    vec!["127.0.0.1:6742".to_string()]
+}
+
+fn default_network_led_count() -> usize {
+    60
+}
+
+fn default_source_zone() -> String {
+    "keyboard".to_string()
+}
+
+pub fn default_port_for_protocol(protocol: &str) -> u16 {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "wled_drgb" | "wled" | "drgb" => 21324,
+        "ddp" => 4048,
+        "artnet" | "art-net" | "dmx" => 6454,
+        _ => 21324,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkLedTarget {
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default = "default_network_led_count")]
+    pub led_count: usize,
+    #[serde(default)]
+    pub universe: u16,
+    #[serde(default = "default_source_zone")]
+    pub source_zone: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl NetworkLedTarget {
+    pub fn sanitize(&mut self) {
+        self.name = self.name.trim().to_string();
+        self.host = self.host.trim().to_string();
+        self.protocol = match self.protocol.trim().to_ascii_lowercase().as_str() {
+            "wled_drgb" | "wled" | "drgb" => "wled_drgb".to_string(),
+            "ddp" => "ddp".to_string(),
+            "artnet" | "art-net" | "dmx" => "artnet".to_string(),
+            _ => "wled_drgb".to_string(),
+        };
+        if self.port == 0 {
+            self.port = default_port_for_protocol(&self.protocol);
+        }
+        self.led_count = self.led_count.clamp(1, 1024);
+        self.source_zone = match self.source_zone.trim().to_ascii_lowercase().as_str() {
+            "keyboard" | "ambient" | "exhaust" | "ram" => {
+                self.source_zone.trim().to_ascii_lowercase()
+            }
+            _ => "keyboard".to_string(),
+        };
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlatformIntegrationsConfig {
+    #[serde(default = "default_openrgb_servers")]
+    pub openrgb_servers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub wooting_hid_enabled: bool,
+    #[serde(default = "default_true")]
+    pub qmk_openrgb_hid_enabled: bool,
+    #[serde(default = "default_true")]
+    pub linux_sysfs_kbd_enabled: bool,
+    #[serde(default)]
+    pub razer_chroma_sdk_enabled: bool,
+    #[serde(default = "default_true")]
+    pub steelseries_gamesense_enabled: bool,
+    #[serde(default)]
+    pub network_targets: Vec<NetworkLedTarget>,
+}
+
+impl Default for PlatformIntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            openrgb_servers: default_openrgb_servers(),
+            wooting_hid_enabled: true,
+            qmk_openrgb_hid_enabled: true,
+            linux_sysfs_kbd_enabled: true,
+            razer_chroma_sdk_enabled: false,
+            steelseries_gamesense_enabled: true,
+            network_targets: Vec::new(),
+        }
+    }
+}
+
+impl PlatformIntegrationsConfig {
+    pub fn sanitize(&mut self) {
+        let mut servers = Vec::with_capacity(self.openrgb_servers.len());
+        for raw in &self.openrgb_servers {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if trimmed.contains(':') {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}:6742")
+            };
+            if !servers.iter().any(|s: &String| s.eq_ignore_ascii_case(&normalized)) {
+                servers.push(normalized);
+            }
+        }
+        self.openrgb_servers = servers;
+
+        let mut cleaned_targets = Vec::with_capacity(self.network_targets.len());
+        for mut t in self.network_targets.drain(..) {
+            t.sanitize();
+            if t.name.is_empty() || t.host.is_empty() {
+                continue;
+            }
+            if let Some(pos) = cleaned_targets
+                .iter()
+                .position(|x: &NetworkLedTarget| x.name.eq_ignore_ascii_case(&t.name))
+            {
+                cleaned_targets[pos] = t;
+            } else {
+                cleaned_targets.push(t);
+            }
+        }
+        self.network_targets = cleaned_targets;
+    }
+
+    pub fn load() -> Self {
+        let path = config_file("platforms.json");
+        let mut cfg = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PlatformIntegrationsConfig>(&s).ok())
+            .unwrap_or_default();
+        cfg.sanitize();
+        cfg
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let mut stored = self.clone();
+        stored.sanitize();
+        write_json_atomic(&config_file("platforms.json"), &stored, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_integrations_config_defaults_and_sanitizes() {
+        let mut cfg = PlatformIntegrationsConfig::default();
+        assert_eq!(cfg.openrgb_servers, vec!["127.0.0.1:6742"]);
+        assert!(cfg.wooting_hid_enabled);
+        assert!(cfg.qmk_openrgb_hid_enabled);
+        assert!(cfg.linux_sysfs_kbd_enabled);
+        assert!(!cfg.razer_chroma_sdk_enabled);
+        assert!(cfg.steelseries_gamesense_enabled);
+        assert!(cfg.network_targets.is_empty());
+
+        cfg.openrgb_servers = vec!["127.0.0.1".into(), "127.0.0.1:6742".into(), "  ".into(), "192.0.2.10:6743".into()];
+        cfg.network_targets = vec![
+            NetworkLedTarget {
+                name: " Desk Strip ".into(),
+                protocol: "wled".into(),
+                host: "192.0.2.20".into(),
+                port: 0,
+                led_count: 9999,
+                universe: 0,
+                source_zone: "unknown".into(),
+                enabled: true,
+            },
+            NetworkLedTarget {
+                name: "Wall".into(),
+                protocol: "dmx".into(),
+                host: "192.0.2.30".into(),
+                port: 0,
+                led_count: 0,
+                universe: 2,
+                source_zone: "ambient".into(),
+                enabled: true,
+            },
+            NetworkLedTarget {
+                name: "".into(),
+                protocol: "ddp".into(),
+                host: "192.0.2.40".into(),
+                port: 0,
+                led_count: 60,
+                universe: 0,
+                source_zone: "ram".into(),
+                enabled: true,
+            },
+            NetworkLedTarget {
+                name: "Matrix".into(),
+                protocol: "DDP".into(),
+                host: "192.0.2.50".into(),
+                port: 0,
+                led_count: 144,
+                universe: 0,
+                source_zone: "exhaust".into(),
+                enabled: true,
+            },
+        ];
+        cfg.sanitize();
+        assert_eq!(cfg.openrgb_servers, vec!["127.0.0.1:6742", "192.0.2.10:6743"]);
+        assert_eq!(cfg.network_targets.len(), 3);
+        assert_eq!(cfg.network_targets[0].protocol, "wled_drgb");
+        assert_eq!(cfg.network_targets[0].port, 21324);
+        assert_eq!(cfg.network_targets[0].led_count, 1024);
+        assert_eq!(cfg.network_targets[0].source_zone, "keyboard");
+        assert_eq!(cfg.network_targets[1].protocol, "artnet");
+        assert_eq!(cfg.network_targets[1].port, 6454);
+        assert_eq!(cfg.network_targets[1].led_count, 1);
+        assert_eq!(cfg.network_targets[1].source_zone, "ambient");
+        assert_eq!(cfg.network_targets[2].protocol, "ddp");
+        assert_eq!(cfg.network_targets[2].port, 4048);
+        assert_eq!(cfg.network_targets[2].source_zone, "exhaust");
+    }
+
+    #[test]
+    fn audio_config_defaults_and_sanitizes_dynamic_palette_fields() {
+        let legacy_json = r#"{
+            "capture_source": "auto",
+            "sensitivity": 1.2,
+            "beat_boost": 1.3,
+            "room_noise_gate": 0.01,
+            "auto_music_mode": true,
+            "trigger_mode": "play",
+            "selected_theme": "music_spectrum"
+        }"#;
+        let mut cfg: AudioConfig = serde_json::from_str(legacy_json).expect("legacy parse");
+        cfg.sanitize();
+        assert!(cfg.extra_colors.is_empty());
+        assert_eq!(cfg.color_motion, "reactive");
+        assert!((cfg.color_motion_speed - 1.0).abs() < 1e-6);
+        assert!(cfg.auto_expand_palette);
+        assert_eq!(cfg.blend_theme, "");
+        assert!((cfg.blend_theme_mix - 0.35).abs() < 1e-6);
+
+        cfg.extra_colors = vec![
+            "#00f0ff".into(),
+            "not-a-hex".into(),
+            "00F0FF".into(),
+            "ff00aa".into(),
+        ];
+        for i in 0..15 {
+            cfg.extra_colors.push(format!("{i:02X}2040"));
+        }
+        cfg.color_motion = "invalid_mode".into();
+        cfg.color_motion_speed = 9.0;
+        cfg.blend_theme = " OFF ".into();
+        cfg.blend_theme_mix = 1.7;
+        cfg.sanitize();
+
+        assert_eq!(cfg.extra_colors.len(), 12);
+        assert_eq!(cfg.extra_colors[0], "00F0FF");
+        assert_eq!(cfg.extra_colors[1], "FF00AA");
+        assert_eq!(cfg.color_motion, "reactive");
+        assert!((cfg.color_motion_speed - 3.0).abs() < 1e-6);
+        assert_eq!(cfg.blend_theme, "");
+        assert!((cfg.blend_theme_mix - 1.0).abs() < 1e-6);
+    }
 }

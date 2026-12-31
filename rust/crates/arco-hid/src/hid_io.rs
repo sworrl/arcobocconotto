@@ -17,22 +17,38 @@ pub fn windows_hid_path_matches(path: &str, vid: u16, pid: Option<u16>) -> bool 
     let lower = path.to_ascii_lowercase();
     // Classic USB / 2.4G HID paths look like `hid#vid_2dc8&pid_310b&...`.
     // Bluetooth LE HID paths instead look like
-    // `hid#{00001812-...}_dev_vid&122dc8_pid&6012_rev&...` (0x12 is the
-    // Bluetooth SIG vendor-id source; the 4-digit VID is still 2DC8).
+    // `hid#{00001812-...}_dev_vid&<src><vid>_pid&<pid>_rev&...` where `<src>` is a
+    // 2-hex-digit vendor-id source (0x12 = Bluetooth SIG, 0x02 = USB-IF, etc.).
     let classic_vid = format!("vid_{vid:04x}");
-    let ble_vid = format!("dev_vid&12{vid:04x}");
-    let is_ble = lower.contains("00001812") || lower.contains("dev_vid&12");
-    let vid_matches = lower.contains(&classic_vid) || (is_ble && lower.contains(&ble_vid));
-    if !vid_matches {
-        return false;
+    let vid_hex = format!("{vid:04x}");
+    let classic_matches = lower.contains(&classic_vid)
+        && match pid {
+            Some(p) => lower.contains(&format!("vid_{vid:04x}&pid_{p:04x}")),
+            None => true,
+        };
+    if classic_matches {
+        return true;
     }
-    match pid {
-        Some(p) => {
-            lower.contains(&format!("vid_{vid:04x}&pid_{p:04x}"))
-                || (is_ble && lower.contains(&format!("dev_vid&12{vid:04x}_pid&{p:04x}")))
+
+    let mut search = lower.as_str();
+    while let Some(pos) = search.find("dev_vid&") {
+        let after = &search[pos + "dev_vid&".len()..];
+        if after.len() >= 6 && after.as_bytes()[..6].iter().all(|b| b.is_ascii_hexdigit()) {
+            let vid_slice = &after[2..6];
+            if vid_slice == vid_hex {
+                let rest = &after[6..];
+                let pid_ok = match pid {
+                    Some(p) => rest.starts_with(&format!("_pid&{p:04x}")),
+                    None => true,
+                };
+                if pid_ok {
+                    return true;
+                }
+            }
         }
-        None => true,
+        search = &after[after.len().min(1)..];
     }
+    false
 }
 
 /// Enumerates HID device paths, pre-filtering by VID/PID on Windows before opening handles.
@@ -52,17 +68,35 @@ pub fn enumerate_hid_paths_filtered(vid: u16, pid: Option<u16>) -> Vec<String> {
     }
 }
 
+/// Probes HID device descriptors and returns matches for the given Usage Page (and optional Usage).
+/// Handles are opened with zero read/write access on Windows so active drivers are not disturbed.
+pub fn enumerate_hid_by_usage_page(usage_page: u16, usage: Option<u16>) -> Vec<HidCapsInfo> {
+    let mut out = Vec::new();
+    for path in os::enumerate_hid_paths() {
+        if let Ok(h) = os::open_hid_feature_device(&path) {
+            if h.info.usage_page == usage_page && usage.map(|u| h.info.usage == u).unwrap_or(true) {
+                out.push(h.info.clone());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 pub mod os {
     use super::*;
     use std::ffi::c_void;
     use std::ptr;
     use windows::core::GUID;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
     };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -145,6 +179,7 @@ pub mod os {
     pub struct HidHandle {
         pub handle: HANDLE,
         pub info: HidCapsInfo,
+        overlapped: bool,
     }
 
     // Win32 HID handles are thread-safe kernel objects protected by caller Mutex.
@@ -192,12 +227,91 @@ pub mod os {
         }
 
         pub fn write_file_report(&self, data: &[u8]) -> Result<()> {
+            if self.overlapped {
+                let ev = unsafe {
+                    CreateEventW(None, true, false, None)
+                        .map_err(|e| anyhow!("CreateEventW failed: {e}"))?
+                };
+                let mut ov = OVERLAPPED {
+                    hEvent: ev,
+                    ..Default::default()
+                };
+                let mut written = 0u32;
+                let res = unsafe { WriteFile(self.handle, Some(data), Some(&mut written), Some(&mut ov)) };
+                if let Err(e) = res {
+                    let last = unsafe { GetLastError() };
+                    if last != ERROR_IO_PENDING {
+                        unsafe { let _ = CloseHandle(ev); }
+                        return Err(anyhow!("WriteFile HID failed on {}: {e}", self.info.path));
+                    }
+                    let wait = unsafe { WaitForSingleObject(ev, 250) };
+                    if wait != WAIT_OBJECT_0 {
+                        unsafe {
+                            let _ = CancelIo(self.handle);
+                            let _ = CloseHandle(ev);
+                        }
+                        return Err(anyhow!("WriteFile HID timed out on {}", self.info.path));
+                    }
+                    let ok = unsafe { GetOverlappedResult(self.handle, &ov, &mut written, false) };
+                    unsafe { let _ = CloseHandle(ev); }
+                    ok.map_err(|e2| anyhow!("WriteFile GetOverlappedResult failed on {}: {e2}", self.info.path))?;
+                    return Ok(());
+                }
+                unsafe { let _ = CloseHandle(ev); }
+                return Ok(());
+            }
             let mut written = 0u32;
             unsafe {
                 WriteFile(self.handle, Some(data), Some(&mut written), None)
                     .map_err(|e| anyhow!("WriteFile HID failed on {}: {e}", self.info.path))?;
             }
             Ok(())
+        }
+
+        pub fn read_report_timeout(&self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if !self.overlapped {
+                let mut read_n = 0u32;
+                unsafe {
+                    ReadFile(self.handle, Some(buf), Some(&mut read_n), None)
+                        .map_err(|e| anyhow!("ReadFile HID failed on {}: {e}", self.info.path))?;
+                }
+                return Ok(read_n as usize);
+            }
+            let ev = unsafe {
+                CreateEventW(None, true, false, None)
+                    .map_err(|e| anyhow!("CreateEventW failed: {e}"))?
+            };
+            let mut ov = OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            };
+            let mut read_n = 0u32;
+            let res = unsafe { ReadFile(self.handle, Some(buf), Some(&mut read_n), Some(&mut ov)) };
+            if let Err(e) = res {
+                let last = unsafe { GetLastError() };
+                if last != ERROR_IO_PENDING {
+                    unsafe { let _ = CloseHandle(ev); }
+                    return Err(anyhow!("ReadFile HID failed on {}: {e}", self.info.path));
+                }
+                let wait = unsafe { WaitForSingleObject(ev, timeout_ms) };
+                if wait != WAIT_OBJECT_0 {
+                    unsafe {
+                        let _ = CancelIo(self.handle);
+                        let _ = GetOverlappedResult(self.handle, &ov, &mut read_n, true);
+                        let _ = CloseHandle(ev);
+                    }
+                    return Ok(0);
+                }
+                let ok = unsafe { GetOverlappedResult(self.handle, &ov, &mut read_n, false) };
+                unsafe { let _ = CloseHandle(ev); }
+                ok.map_err(|e2| anyhow!("ReadFile GetOverlappedResult failed on {}: {e2}", self.info.path))?;
+                return Ok(read_n as usize);
+            }
+            unsafe { let _ = CloseHandle(ev); }
+            Ok(read_n as usize)
         }
     }
 
@@ -267,7 +381,7 @@ pub mod os {
     }
 
     pub fn open_hid_feature_device(path: &str) -> Result<HidHandle> {
-        open_hid_with_access(path, 0)
+        open_hid_with_access(path, 0, false)
     }
 
     pub fn open_hid_device(path: &str, read_write: bool) -> Result<HidHandle> {
@@ -276,11 +390,16 @@ pub mod os {
         } else {
             GENERIC_WRITE
         };
-        open_hid_with_access(path, access)
+        open_hid_with_access(path, access, false)
     }
 
-    fn open_hid_with_access(path: &str, access: u32) -> Result<HidHandle> {
+    pub fn open_hid_device_overlapped(path: &str) -> Result<HidHandle> {
+        open_hid_with_access(path, GENERIC_READ | GENERIC_WRITE, true)
+    }
+
+    fn open_hid_with_access(path: &str, access: u32, overlapped: bool) -> Result<HidHandle> {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = if overlapped { FILE_FLAG_OVERLAPPED } else { Default::default() };
         let handle = unsafe {
             CreateFileW(
                 windows::core::PCWSTR(wide.as_ptr()),
@@ -288,12 +407,11 @@ pub mod os {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
-                Default::default(),
+                flags,
                 None,
             )
             .map_err(|e| anyhow!("CreateFileW({path}): {e}"))?
         };
-        let _ = FILE_FLAG_OVERLAPPED;
 
         let mut attrs = HiddAttributes {
             size: std::mem::size_of::<HiddAttributes>() as u32,
@@ -331,7 +449,7 @@ pub mod os {
             }
         }
 
-        Ok(HidHandle { handle, info })
+        Ok(HidHandle { handle, info, overlapped })
     }
 }
 
@@ -355,8 +473,18 @@ pub mod os {
         product: i16,
     }
 
+    const POLLIN: i16 = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
     unsafe extern "C" {
         fn ioctl(fd: i32, request: libc_ulong, ...) -> i32;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     }
 
     pub struct HidHandle {
@@ -387,6 +515,21 @@ pub mod os {
             f.write_all(data)?;
             Ok(())
         }
+
+        pub fn read_report_timeout(&self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+            use std::io::Read;
+            let mut pfd = PollFd {
+                fd: self.file.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { poll(&mut pfd, 1, timeout_ms as i32) };
+            if rc <= 0 || (pfd.revents & POLLIN) == 0 {
+                return Ok(0);
+            }
+            let mut f = &self.file;
+            Ok(f.read(buf)?)
+        }
     }
 
     pub fn enumerate_hid_paths() -> Vec<String> {
@@ -401,6 +544,10 @@ pub mod os {
     }
 
     pub fn open_hid_feature_device(path: &str) -> Result<HidHandle> {
+        open_hid_device(path, true)
+    }
+
+    pub fn open_hid_device_overlapped(path: &str) -> Result<HidHandle> {
         open_hid_device(path, true)
     }
 
@@ -447,5 +594,11 @@ mod tests {
         assert!(windows_hid_path_matches(ble, 0x2dc8, None));
         assert!(!windows_hid_path_matches(ble, 0x2dc8, Some(0x310b)));
         assert!(!windows_hid_path_matches(ble, 0x048d, Some(0x6012)));
+
+        // Real Windows path for the Redragon K762 PRO connected over Bluetooth LE (USB-IF source 02).
+        let rd_ble = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02258a_pid&0040_rev&0300_ff24001fd9ea#8&38b40b4e&0&001e#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert!(windows_hid_path_matches(rd_ble, 0x258a, Some(0x0040)));
+        assert!(windows_hid_path_matches(rd_ble, 0x258a, None));
+        assert!(!windows_hid_path_matches(rd_ble, 0x258a, Some(0x019d)));
     }
 }

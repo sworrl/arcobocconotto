@@ -170,9 +170,19 @@ Usage:
   rgbctl list                            List all registered effects and themes
   rgbctl status                          Show full rig status (hardware, weather, game, music)
   rgbctl notify [color] [--style S] [--zones Z] [--duration MS]
-  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme|cache]
+  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme|cache|palette|motion|speed|expand|blend]
+    palette [status|add <HEX...>|remove <HEX...>|set <HEX...>|clear]
+    motion  <static|drift|beat_shift|reactive>
+    speed   <0.1..3.0>
+    expand  <on|off>
+    blend   <theme_id|off> [mix_pct]
   rgbctl weather [status|alert|clear]
   rgbctl games [list|scan|preview|roms|screen]
+  rgbctl platforms [status|rescan|enable|disable|openrgb|net]
+    enable|disable <wooting|qmk|razer_chroma|steelseries|linux_sysfs>
+    openrgb <add|remove> <host:port>
+    net add <name> <wled_drgb|ddp|artnet> <host> [port] [leds] [zone]
+    net remove <name>
   rgbctl areas                           Show keyboard, exhaust, and 8BitDo controller status
   rgbctl brightness [preset|min-max]     Configure keyboard brightness and sleep dimming
   rgbctl exhaust [mode|brightness|speed] Configure rear exhaust strips (048d:8911)
@@ -398,6 +408,96 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                 }
             }
         }
+        "platforms" | "platform" | "rgb" => {
+            let sub = args.get(1).map(|s| s.to_lowercase()).unwrap_or_else(|| "status".to_string());
+            match sub.as_str() {
+                "status" | "list" => {
+                    let (_, body) = call_api(&cfg, "GET", "/api/platforms", None).await?;
+                    print_pretty_json(&body);
+                }
+                "rescan" | "scan" => {
+                    let (_, body) = call_api(&cfg, "POST", "/api/platforms/rescan", None).await?;
+                    print_pretty_json(&body);
+                }
+                "enable" | "disable" => {
+                    let on = sub == "enable";
+                    let target = args.get(2).map(|s| s.to_lowercase()).ok_or_else(|| {
+                        anyhow!("usage: rgbctl platforms {sub} <wooting|qmk|razer_chroma|steelseries|linux_sysfs>")
+                    })?;
+                    let key = match target.as_str() {
+                        "wooting" | "wooting_hid" => "wooting_hid_enabled",
+                        "qmk" | "qmk_openrgb" | "via" => "qmk_openrgb_hid_enabled",
+                        "razer" | "razer_chroma" | "chroma" => "razer_chroma_sdk_enabled",
+                        "steelseries" | "gamesense" | "gg" => "steelseries_gamesense_enabled",
+                        "linux" | "sysfs" | "linux_sysfs" => "linux_sysfs_kbd_enabled",
+                        other => return Err(anyhow!("unknown platform '{other}'")),
+                    };
+                    let payload = serde_json::to_vec(&json!({ key: on }))?;
+                    let (_, body) = call_api(&cfg, "POST", "/api/platforms", Some(payload)).await?;
+                    print_pretty_json(&body);
+                }
+                "openrgb" => {
+                    let action = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+                    let addr = args.get(3).cloned().unwrap_or_default();
+                    if !matches!(action.as_str(), "add" | "remove") || addr.is_empty() {
+                        return Err(anyhow!("usage: rgbctl platforms openrgb <add|remove> <host:port>"));
+                    }
+                    let (_, cur_body) = call_api(&cfg, "GET", "/api/platforms", None).await?;
+                    let cur_val: Value = serde_json::from_str(&cur_body)?;
+                    let mut servers: Vec<String> = cur_val
+                        .pointer("/config/openrgb_servers")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let norm = if addr.contains(':') { addr } else { format!("{addr}:6742") };
+                    if action == "add" {
+                        if !servers.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                            servers.push(norm);
+                        }
+                    } else {
+                        servers.retain(|s| !s.eq_ignore_ascii_case(&norm));
+                    }
+                    let payload = serde_json::to_vec(&json!({ "openrgb_servers": servers }))?;
+                    let (_, body) = call_api(&cfg, "POST", "/api/platforms", Some(payload)).await?;
+                    print_pretty_json(&body);
+                }
+                "net" | "network" | "wled" | "ddp" | "artnet" => {
+                    let action = args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+                    match action.as_str() {
+                        "add" | "set" => {
+                            if args.len() < 6 {
+                                return Err(anyhow!("usage: rgbctl platforms net add <name> <wled_drgb|ddp|artnet> <host> [port] [leds] [zone]"));
+                            }
+                            let name = args[3].clone();
+                            let protocol = args[4].to_lowercase();
+                            let host = args[5].clone();
+                            let port = args.get(6).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                            let led_count = args.get(7).and_then(|s| s.parse::<usize>().ok()).unwrap_or(60);
+                            let source_zone = args.get(8).cloned().unwrap_or_else(|| "keyboard".to_string());
+                            let payload = serde_json::to_vec(&json!({
+                                "name": name,
+                                "protocol": protocol,
+                                "host": host,
+                                "port": port,
+                                "led_count": led_count,
+                                "source_zone": source_zone,
+                                "enabled": true
+                            }))?;
+                            let (_, body) = call_api(&cfg, "POST", "/api/platforms/network", Some(payload)).await?;
+                            print_pretty_json(&body);
+                        }
+                        "remove" | "delete" | "rm" => {
+                            let name = args.get(3).ok_or_else(|| anyhow!("usage: rgbctl platforms net remove <name>"))?;
+                            let enc: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                            let (_, body) = call_api(&cfg, "DELETE", &format!("/api/platforms/network/{enc}"), None).await?;
+                            print_pretty_json(&body);
+                        }
+                        _ => return Err(anyhow!("usage: rgbctl platforms net <add|remove> ...")),
+                    }
+                }
+                _ => return Err(anyhow!("unknown platforms subcommand '{sub}'")),
+            }
+        }
         "areas" => {
             let (_, body) = call_api(&cfg, "GET", "/api/areas", None).await?;
             print_pretty_json(&body);
@@ -524,6 +624,44 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                 print_pretty_json(&body);
                 return Ok(());
             }
+            if sub == "palette" {
+                let action = args.get(2).map(|s| s.to_lowercase()).unwrap_or_else(|| "status".to_string());
+                if action == "status" {
+                    let (_, body) = call_api(&cfg, "GET", "/api/music/status", None).await?;
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        let summary = json!({
+                            "extra_colors": v.pointer("/config/extra_colors").cloned().unwrap_or(json!([])),
+                            "color_motion": v.pointer("/config/color_motion").cloned().unwrap_or(json!("reactive")),
+                            "color_motion_speed": v.pointer("/config/color_motion_speed").cloned().unwrap_or(json!(1.0)),
+                            "auto_expand_palette": v.pointer("/config/auto_expand_palette").cloned().unwrap_or(json!(true)),
+                            "blend_theme": v.pointer("/config/blend_theme").cloned().unwrap_or(json!("")),
+                            "blend_theme_mix": v.pointer("/config/blend_theme_mix").cloned().unwrap_or(json!(0.35)),
+                            "track_palette": v.pointer("/track/palette").cloned().unwrap_or(json!([])),
+                            "highlight_hex": v.pointer("/track/highlight_hex").cloned().unwrap_or(json!("")),
+                            "art_source": v.pointer("/track/art_source").cloned().unwrap_or(json!("")),
+                        });
+                        println!("{}", serde_json::to_string_pretty(&summary)?);
+                        return Ok(());
+                    }
+                    print_pretty_json(&body);
+                    return Ok(());
+                }
+                let colors: Vec<String> = if action == "clear" {
+                    Vec::new()
+                } else {
+                    args[3..].to_vec()
+                };
+                if action != "clear" && colors.is_empty() {
+                    return Err(anyhow!("usage: rgbctl music palette <add|remove|set|clear|status> [HEX...]"));
+                }
+                if !matches!(action.as_str(), "add" | "remove" | "set" | "clear") {
+                    return Err(anyhow!("unknown palette action '{action}' (expected status|add|remove|set|clear)"));
+                }
+                let payload = serde_json::to_vec(&json!({ "mode": action, "palette": colors }))?;
+                let (_, body) = call_api(&cfg, "POST", "/api/music/palette", Some(payload)).await?;
+                print_pretty_json(&body);
+                return Ok(());
+            }
             let p = match sub.as_str() {
                 "source" | "src" if args.len() > 2 => json!({"capture_source": args[2].to_lowercase()}),
                 "device" | "dev" if args.len() > 2 => json!({"preferred_device_name": args[2..].join(" ")}),
@@ -539,6 +677,23 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                     json!({"auto_music_mode": on})
                 }
                 "deadband" | "pause_deadband" if args.len() > 2 => json!({"pause_deadband_sec": args[2].parse::<f64>()?}),
+                "motion" | "color_motion" if args.len() > 2 => json!({"color_motion": args[2].to_lowercase()}),
+                "speed" | "motion_speed" | "color_motion_speed" if args.len() > 2 => json!({"color_motion_speed": args[2].parse::<f64>()?}),
+                "expand" | "auto_expand" | "auto_expand_palette" if args.len() > 2 => {
+                    let on = matches!(args[2].to_lowercase().as_str(), "on" | "true" | "1" | "yes" | "enable" | "enabled");
+                    json!({"auto_expand_palette": on})
+                }
+                "blend" | "blend_theme" if args.len() > 2 => {
+                    let raw_t = args[2].to_lowercase();
+                    let theme_id = if raw_t == "off" || raw_t == "none" || raw_t == "clear" { String::new() } else { raw_t };
+                    if let Some(raw_m) = args.get(3) {
+                        let n = raw_m.trim_end_matches('%').parse::<f64>()?;
+                        let mix = if n > 1.0 { n / 100.0 } else { n };
+                        json!({"blend_theme": theme_id, "blend_theme_mix": mix.clamp(0.0, 1.0)})
+                    } else {
+                        json!({"blend_theme": theme_id})
+                    }
+                }
                 "trigger" if args.len() > 2 => json!({"trigger_mode": args[2].to_lowercase()}),
                 "theme" if args.len() > 2 => json!({"selected_theme": args[2].to_lowercase()}),
                 "loopback" | "room_mic" | "line_in" | "spotify_connect" => json!({"capture_source": sub}),

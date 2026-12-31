@@ -899,6 +899,36 @@
           <div id="musicArtSwatches" style="display:flex; gap:4px;"></div>
         </div>
       </div>
+
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Dynamic Palette &amp; Album Art Mixing</div>
+          <button id="musicAutoExpandBtn" class="btn-mini" onclick="toggleMusicAutoExpand()">Auto-Expand: ON</button>
+        </div>
+        <div style="display:flex; gap:0.45rem; align-items:center;">
+          <select id="musicColorMotionSelect" class="game-select" onchange="updateMusicSettings({color_motion: this.value})" title="How album-art colors evolve while music plays">
+            <option value="reactive">Reactive (Audio + Drift)</option>
+            <option value="drift">Ribbon Drift</option>
+            <option value="beat_shift">Beat Shift</option>
+            <option value="static">Static Cover Art</option>
+          </select>
+          <input id="musicMotionSpeedSlider" type="range" min="0.2" max="2.5" step="0.1" value="1.0" style="width:74px; accent-color: var(--accent-cyan); cursor: pointer;" oninput="onMusicMotionPreview()" onchange="pushMusicMotionSpeed()">
+          <span id="musicMotionSpeedLabel" class="game-platform" style="min-width:34px; text-align:right;">1.0x</span>
+        </div>
+        <div style="display:flex; gap:0.45rem; align-items:center;">
+          <select id="musicBlendThemeSelect" class="game-select" onchange="updateMusicSettings({blend_theme: this.value})" title="Optional theme palette blended with live album art">
+            <option value="">None (Album Art Only)</option>
+          </select>
+          <input id="musicBlendMixSlider" type="range" min="0" max="100" step="5" value="35" style="width:74px; accent-color: var(--accent-purple); cursor: pointer;" oninput="onMusicBlendPreview()" onchange="pushMusicBlendMix()">
+          <span id="musicBlendMixLabel" class="game-platform" style="min-width:34px; text-align:right;">35%</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap; margin-top:0.15rem;">
+          <input id="musicExtraColorPicker" type="color" value="#00F0FF" style="width:26px;height:24px;padding:0;border:1px solid var(--border-color);border-radius:4px;background:transparent;cursor:pointer;" title="Pick a custom color to weave into album art">
+          <button class="btn-mini" onclick="addMusicExtraColor()">+ Add</button>
+          <button class="btn-mini" onclick="clearMusicExtraColors()">Clear</button>
+          <div id="musicExtraColorChips" style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;"></div>
+        </div>
+      </div>
     </div>
 
     <details style="margin-top: 0.25rem;">
@@ -910,6 +940,59 @@
         <button class="btn-tray" onclick="saveSpotifyOAuth()">Save Spotify API Creds</button>
       </div>
     </details>
+  </div>
+
+  <div class="game-panel">
+    <div class="game-panel-header">
+      <div class="game-panel-title">
+        <span>Keyboards, Ecosystems &amp; Network RGB Platforms</span>
+        <span id="platSummaryBadge" class="game-badge">Scanning platforms...</span>
+      </div>
+      <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
+        <button id="platWootingBtn" class="btn-mini" onclick="togglePlatformFlag('wooting_hid_enabled')">Wooting: ON</button>
+        <button id="platQmkBtn" class="btn-mini" onclick="togglePlatformFlag('qmk_openrgb_hid_enabled')">QMK/VIA: ON</button>
+        <button id="platRazerBtn" class="btn-mini" onclick="togglePlatformFlag('razer_chroma_sdk_enabled')">Chroma SDK: OFF</button>
+        <button id="platSsBtn" class="btn-mini" onclick="togglePlatformFlag('steelseries_gamesense_enabled')">GameSense: ON</button>
+        <button class="btn-tray" style="padding:0.32rem 0.65rem;font-size:0.75rem;" onclick="rescanPlatforms()">Rescan Hardware</button>
+      </div>
+    </div>
+    <div id="platStatusBadges" style="display:flex; gap:0.4rem; flex-wrap:wrap; margin-bottom:0.65rem;"></div>
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:0.75rem;">
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">OpenRGB SDK Servers (2D Matrix + Devices)</div>
+        </div>
+        <div style="display:flex; gap:0.4rem; margin-bottom:0.4rem;">
+          <input id="platOrgbAddrInput" class="search-box" style="flex:1;padding:0.32rem 0.55rem;font-size:0.76rem;" placeholder="127.0.0.1:6742">
+          <button class="btn-mini" onclick="addOpenRgbServer()">+ Add</button>
+        </div>
+        <div id="platOrgbList" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div>
+      </div>
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Network Strips (WLED DRGB / DDP / Art-Net 4)</div>
+        </div>
+        <div style="display:flex; gap:0.32rem; flex-wrap:wrap; margin-bottom:0.4rem;">
+          <input id="platNetName" class="search-box" style="width:92px;padding:0.3rem 0.45rem;font-size:0.74rem;" placeholder="Name">
+          <select id="platNetProto" class="game-select" style="width:98px;padding:0.3rem 0.35rem;font-size:0.74rem;">
+            <option value="wled_drgb">WLED DRGB</option>
+            <option value="ddp">DDP</option>
+            <option value="artnet">Art-Net 4</option>
+          </select>
+          <input id="platNetHost" class="search-box" style="width:110px;padding:0.3rem 0.45rem;font-size:0.74rem;" placeholder="IP / host">
+          <input id="platNetPort" type="number" class="search-box" style="width:62px;padding:0.3rem 0.4rem;font-size:0.74rem;" placeholder="Port">
+          <input id="platNetLeds" type="number" class="search-box" style="width:54px;padding:0.3rem 0.4rem;font-size:0.74rem;" placeholder="LEDs" value="60">
+          <select id="platNetZone" class="game-select" style="width:82px;padding:0.3rem 0.35rem;font-size:0.74rem;">
+            <option value="keyboard">Keyboard</option>
+            <option value="ambient">Ambient</option>
+            <option value="exhaust">Exhaust</option>
+            <option value="ram">RAM</option>
+          </select>
+          <button class="btn-mini" onclick="addNetworkTarget()">+ Add</button>
+        </div>
+        <div id="platNetList" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div>
+      </div>
+    </div>
   </div>
 
   <div class="game-panel">
@@ -996,6 +1079,7 @@ let romSystemsData = [];
 let romSearchTimer = null;
 let musicAutoEnabled = true;
 let musicAutoGainEnabled = true;
+let musicAutoExpandEnabled = true;
 let lastSpectrumColors = [];
 let kbdSleepEnabled = true;
 let ctlWakeOnInput = true;
@@ -1983,11 +2067,85 @@ async function loadEffects() {
 
     renderCategoryPills(categories);
     renderThemes();
+    populateMusicBlendThemes();
     await loadGames();
     refresh();
   } catch (e) {
     console.error('Load effects error:', e);
   }
+}
+
+function populateMusicBlendThemes() {
+  const sel = document.getElementById('musicBlendThemeSelect');
+  if (!sel || sel.options.length > 1 || !Array.isArray(allThemesData) || allThemesData.length === 0) return;
+  const curVal = sel.dataset.pendingValue !== undefined ? sel.dataset.pendingValue : sel.value;
+  const sorted = [...allThemesData].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+  for (const th of sorted) {
+    if (!th || !th.id || !Array.isArray(th.palette_hex) || th.palette_hex.length === 0) continue;
+    const opt = document.createElement('option');
+    opt.value = th.id;
+    opt.textContent = th.name || th.id;
+    sel.appendChild(opt);
+  }
+  sel.value = curVal || '';
+}
+
+function hexToRgbTuple(hex) {
+  const h = String(hex || '').replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+function rgbTupleToHex(r, g, b) {
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0').toUpperCase();
+  return clamp(r) + clamp(g) + clamp(b);
+}
+
+function blendHex(a, b, t) {
+  const ra = hexToRgbTuple(a);
+  const rb = hexToRgbTuple(b);
+  if (!ra) return b;
+  if (!rb) return a;
+  const u = Math.max(0, Math.min(1, t));
+  return rgbTupleToHex(ra[0] + (rb[0] - ra[0]) * u, ra[1] + (rb[1] - ra[1]) * u, ra[2] + (rb[2] - ra[2]) * u);
+}
+
+function sampleHexStrip(arr, pos01) {
+  if (!Array.isArray(arr) || arr.length === 0) return '00F0FF';
+  if (arr.length === 1) return arr[0];
+  const u = ((pos01 % 1) + 1) % 1;
+  const scaled = u * arr.length;
+  const i0 = Math.floor(scaled) % arr.length;
+  const i1 = (i0 + 1) % arr.length;
+  return blendHex(arr[i0], arr[i1], scaled - Math.floor(scaled));
+}
+
+function composePreviewSpectrumColors(baseCols, extraCols, blendThemeId, blendMix) {
+  const out = [];
+  const src = Array.isArray(baseCols) && baseCols.length > 0 ? baseCols : ['00F0FF', '00FF66', 'FF007F', 'FFE600'];
+  for (let i = 0; i < 20; i++) {
+    const ci = Math.min(src.length - 1, Math.round((i / 19) * (src.length - 1)));
+    out.push(String(src[ci] || '00F0FF').replace(/^#/, ''));
+  }
+  if (Array.isArray(extraCols) && extraCols.length > 0) {
+    for (let i = 0; i < 20; i++) {
+      const u = i / 19;
+      const ec = sampleHexStrip(extraCols, u);
+      const wave = 0.5 + 0.5 * Math.sin(u * Math.PI * 2 * (Math.min(extraCols.length, 3) * 0.5 + 0.5));
+      out[i] = blendHex(out[i], ec, 0.38 + 0.24 * wave);
+    }
+  }
+  const mix = Math.max(0, Math.min(1, Number(blendMix) || 0));
+  if (blendThemeId && mix > 0.001 && Array.isArray(allThemesData)) {
+    const th = allThemesData.find(t => (t.id || '').toLowerCase() === String(blendThemeId).toLowerCase());
+    const tcols = (th && Array.isArray(th.palette_hex)) ? th.palette_hex : [];
+    if (tcols.length > 0) {
+      for (let i = 0; i < 20; i++) {
+        out[i] = blendHex(out[i], sampleHexStrip(tcols, i / 19), mix);
+      }
+    }
+  }
+  return out;
 }
 
 function renderMusicUI(m) {
@@ -2012,6 +2170,48 @@ function renderMusicUI(m) {
       autoGainBtn.textContent = `Auto-Gain: ON (${sign}${tel.auto_gain_db.toFixed(1)} dB)`;
     } else {
       autoGainBtn.textContent = 'Auto-Gain: ' + (musicAutoGainEnabled ? 'ON' : 'OFF');
+    }
+  }
+
+  musicAutoExpandEnabled = cfg.auto_expand_palette !== false;
+  const expandBtn = document.getElementById('musicAutoExpandBtn');
+  if (expandBtn) {
+    expandBtn.textContent = 'Auto-Expand: ' + (musicAutoExpandEnabled ? 'ON' : 'OFF');
+  }
+  const motionSel = document.getElementById('musicColorMotionSelect');
+  if (motionSel && document.activeElement !== motionSel && cfg.color_motion) {
+    motionSel.value = cfg.color_motion;
+  }
+  const speedEl = document.getElementById('musicMotionSpeedSlider');
+  if (speedEl && document.activeElement !== speedEl && typeof cfg.color_motion_speed === 'number') {
+    speedEl.value = String(cfg.color_motion_speed.toFixed(1));
+  }
+  onMusicMotionPreview();
+
+  populateMusicBlendThemes();
+  const blendSel = document.getElementById('musicBlendThemeSelect');
+  if (blendSel && document.activeElement !== blendSel) {
+    const bt = cfg.blend_theme || '';
+    blendSel.dataset.pendingValue = bt;
+    blendSel.value = bt;
+  }
+  const blendMixEl = document.getElementById('musicBlendMixSlider');
+  if (blendMixEl && document.activeElement !== blendMixEl && typeof cfg.blend_theme_mix === 'number') {
+    blendMixEl.value = String(Math.round(cfg.blend_theme_mix * 100));
+  }
+  onMusicBlendPreview();
+
+  const extraColors = Array.isArray(cfg.extra_colors) ? cfg.extra_colors : [];
+  const chipsBox = document.getElementById('musicExtraColorChips');
+  if (chipsBox) {
+    chipsBox.innerHTML = '';
+    for (const hx of extraColors) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.title = `Remove #${hx}`;
+      chip.style.cssText = `width:18px;height:18px;border-radius:4px;background:#${hx};border:1px solid rgba(255,255,255,0.45);cursor:pointer;padding:0;`;
+      chip.addEventListener('click', () => removeMusicExtraColor(hx));
+      chipsBox.appendChild(chip);
     }
   }
 
@@ -2100,9 +2300,10 @@ function renderMusicUI(m) {
     bpmBadge.textContent = bpm > 0 ? `BPM: ${Math.round(bpm)}` : 'BPM: --';
   }
 
-  const specCols = (media.spectrum_cols && media.spectrum_cols.length === 20)
+  const rawSpecCols = (media.spectrum_cols && media.spectrum_cols.length === 20)
     ? media.spectrum_cols
     : ((tr.spectrum_cols && tr.spectrum_cols.length === 20) ? tr.spectrum_cols : ((media.palette && media.palette.length ? media.palette : tr.palette) || []));
+  const specCols = composePreviewSpectrumColors(rawSpecCols, extraColors, cfg.blend_theme || '', cfg.blend_theme_mix ?? 0.35);
   lastSpectrumColors = specCols;
   updateSpectrumBars(rich.bands20 || tel.bands20 || rich.bands || tel.bands || [], specCols);
 
@@ -2148,6 +2349,70 @@ async function toggleMusicAutoGain() {
   await updateMusicSettings({ auto_gain: !musicAutoGainEnabled });
 }
 
+async function toggleMusicAutoExpand() {
+  await updateMusicSettings({ auto_expand_palette: !musicAutoExpandEnabled });
+}
+
+function onMusicMotionPreview() {
+  const s = document.getElementById('musicMotionSpeedSlider');
+  const lbl = document.getElementById('musicMotionSpeedLabel');
+  if (s && lbl) lbl.textContent = `${parseFloat(s.value).toFixed(1)}x`;
+}
+
+async function pushMusicMotionSpeed() {
+  const s = document.getElementById('musicMotionSpeedSlider');
+  if (!s) return;
+  await updateMusicSettings({ color_motion_speed: parseFloat(s.value) });
+}
+
+function onMusicBlendPreview() {
+  const s = document.getElementById('musicBlendMixSlider');
+  const lbl = document.getElementById('musicBlendMixLabel');
+  if (s && lbl) lbl.textContent = `${parseInt(s.value, 10)}%`;
+}
+
+async function pushMusicBlendMix() {
+  const s = document.getElementById('musicBlendMixSlider');
+  if (!s) return;
+  await updateMusicSettings({ blend_theme_mix: parseInt(s.value, 10) / 100.0 });
+}
+
+async function addMusicExtraColor() {
+  const picker = document.getElementById('musicExtraColorPicker');
+  if (!picker || !picker.value) return;
+  const hex = picker.value.replace(/^#/, '').toUpperCase();
+  try {
+    const m = await apiJSON('/api/music/palette', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'add', palette: [hex] })
+    });
+    renderMusicUI(m);
+  } catch (_) {}
+}
+
+async function removeMusicExtraColor(hex) {
+  try {
+    const m = await apiJSON('/api/music/palette', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'remove', palette: [hex] })
+    });
+    renderMusicUI(m);
+  } catch (_) {}
+}
+
+async function clearMusicExtraColors() {
+  try {
+    const m = await apiJSON('/api/music/palette', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'clear', palette: [] })
+    });
+    renderMusicUI(m);
+  } catch (_) {}
+}
+
 async function startSelectedMusicVisualizer() {
   const sel = document.getElementById('musicThemeSelect');
   const id = (sel && sel.value) ? sel.value : 'music_spectrum';
@@ -2182,10 +2447,185 @@ async function saveSpotifyOAuth() {
   showToast('Saved Spotify Web API credentials');
 }
 
+let platState = null;
+
+function renderPlatformsUI(p) {
+  if (!p) return;
+  platState = p;
+  const cfg = p.config || {};
+  const setBtn = (id, label, on) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = `${label}: ${on ? 'ON' : 'OFF'}`;
+  };
+  setBtn('platWootingBtn', 'Wooting', cfg.wooting_hid_enabled !== false);
+  setBtn('platQmkBtn', 'QMK/VIA', cfg.qmk_openrgb_hid_enabled !== false);
+  setBtn('platRazerBtn', 'Chroma SDK', !!cfg.razer_chroma_sdk_enabled);
+  setBtn('platSsBtn', 'GameSense', cfg.steelseries_gamesense_enabled !== false);
+
+  const badges = document.getElementById('platStatusBadges');
+  const sum = document.getElementById('platSummaryBadge');
+  let activeCount = 0;
+  if (badges) {
+    badges.innerHTML = '';
+    const pushPill = (text, live) => {
+      if (live) activeCount++;
+      const sp = document.createElement('span');
+      sp.className = 'game-badge' + (live ? ' playing' : '');
+      sp.textContent = text;
+      badges.appendChild(sp);
+    };
+    if (p.wooting) pushPill(`Wooting: ${p.wooting.name} (${p.wooting.vendor_id}:${p.wooting.product_id})`, true);
+    else pushPill('Wooting HID: none', false);
+    if (p.qmk_openrgb) pushPill(`QMK: ${p.qmk_openrgb.name} (${p.qmk_openrgb.led_count} LEDs)`, true);
+    else pushPill('QMK OpenRGB: none', false);
+    if (p.linux_sysfs) pushPill(`Linux sysfs: ${p.linux_sysfs.name}`, true);
+    const laCount = Array.isArray(p.lamparray_devices) ? p.lamparray_devices.length : 0;
+    pushPill(`HID LampArray 0x59: ${laCount}`, laCount > 0);
+    const rc = p.razer_chroma || {};
+    pushPill(`Chroma SDK: ${rc.connected ? 'Live' : (rc.enabled ? 'Waiting' : 'Off')}`, !!rc.connected);
+    const ss = p.steelseries_gamesense || {};
+    pushPill(`GameSense: ${ss.connected ? 'Live' : (ss.enabled ? 'Waiting' : 'Off')}`, !!ss.connected);
+    if ((p.network_sent_frames || 0) > 0) pushPill(`Net UDP Frames: ${p.network_sent_frames}`, true);
+  }
+
+  const orgbList = document.getElementById('platOrgbList');
+  if (orgbList) {
+    orgbList.innerHTML = '';
+    const srvs = Array.isArray(p.openrgb_servers) ? p.openrgb_servers : [];
+    for (const s of srvs) {
+      const devCnt = Array.isArray(s.devices) ? s.devices.length : 0;
+      if (s.connected) activeCount++;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn-mini';
+      b.title = 'Click to remove server';
+      b.textContent = `${s.addr} (${s.connected ? devCnt + ' dev' : 'offline'}) x`;
+      b.addEventListener('click', () => removeOpenRgbServer(s.addr));
+      orgbList.appendChild(b);
+    }
+  }
+
+  const netList = document.getElementById('platNetList');
+  if (netList) {
+    netList.innerHTML = '';
+    const tgts = Array.isArray(cfg.network_targets) ? cfg.network_targets : [];
+    for (const t of tgts) {
+      if (t.enabled) activeCount++;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn-mini';
+      b.title = 'Click to remove target';
+      b.textContent = `${t.name} [${t.protocol}] ${t.host}:${t.port} (${t.led_count}/${t.source_zone}) x`;
+      b.addEventListener('click', () => removeNetworkTarget(t.name));
+      netList.appendChild(b);
+    }
+  }
+
+  if (sum) {
+    sum.className = 'game-badge' + (activeCount > 0 ? ' playing' : '');
+    sum.textContent = activeCount > 0 ? `${activeCount} Active External Sink(s)` : 'Standby (Ready to Connect)';
+  }
+}
+
+async function loadPlatforms() {
+  try {
+    const p = await apiJSON('/api/platforms');
+    renderPlatformsUI(p);
+  } catch (_) {}
+}
+
+async function togglePlatformFlag(field) {
+  const cur = platState && platState.config ? !!platState.config[field] : false;
+  try {
+    const p = await apiJSON('/api/platforms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [field]: !cur })
+    });
+    renderPlatformsUI(p);
+  } catch (_) {}
+}
+
+async function rescanPlatforms() {
+  try {
+    const p = await apiJSON('/api/platforms/rescan', { method: 'POST' });
+    renderPlatformsUI(p);
+    showToast('Rescanned keyboards, OpenRGB, and lighting platforms');
+  } catch (_) {}
+}
+
+async function addOpenRgbServer() {
+  const el = document.getElementById('platOrgbAddrInput');
+  const val = el ? el.value.trim() : '';
+  if (!val) return;
+  const cur = (platState && platState.config && Array.isArray(platState.config.openrgb_servers))
+    ? [...platState.config.openrgb_servers]
+    : [];
+  const norm = val.includes(':') ? val : `${val}:6742`;
+  if (!cur.some(s => s.toLowerCase() === norm.toLowerCase())) cur.push(norm);
+  try {
+    const p = await apiJSON('/api/platforms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ openrgb_servers: cur })
+    });
+    if (el) el.value = '';
+    renderPlatformsUI(p);
+  } catch (_) {}
+}
+
+async function removeOpenRgbServer(addr) {
+  const cur = (platState && platState.config && Array.isArray(platState.config.openrgb_servers))
+    ? platState.config.openrgb_servers.filter(s => s.toLowerCase() !== String(addr).toLowerCase())
+    : [];
+  try {
+    const p = await apiJSON('/api/platforms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ openrgb_servers: cur })
+    });
+    renderPlatformsUI(p);
+  } catch (_) {}
+}
+
+async function addNetworkTarget() {
+  const name = (document.getElementById('platNetName')?.value || '').trim();
+  const protocol = document.getElementById('platNetProto')?.value || 'wled_drgb';
+  const host = (document.getElementById('platNetHost')?.value || '').trim();
+  const port = parseInt(document.getElementById('platNetPort')?.value || '0', 10) || 0;
+  const led_count = parseInt(document.getElementById('platNetLeds')?.value || '60', 10) || 60;
+  const source_zone = document.getElementById('platNetZone')?.value || 'keyboard';
+  if (!name || !host) {
+    showToast('Name and host are required for network RGB targets', true);
+    return;
+  }
+  try {
+    const p = await apiJSON('/api/platforms/network', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, protocol, host, port, led_count, source_zone, enabled: true })
+    });
+    const nEl = document.getElementById('platNetName');
+    const hEl = document.getElementById('platNetHost');
+    if (nEl) nEl.value = '';
+    if (hEl) hEl.value = '';
+    renderPlatformsUI(p);
+  } catch (_) {}
+}
+
+async function removeNetworkTarget(name) {
+  try {
+    const p = await apiJSON('/api/platforms/network/' + encodeURIComponent(name), { method: 'DELETE' });
+    renderPlatformsUI(p);
+  } catch (_) {}
+}
+
 loadEffects();
+loadPlatforms();
 connectWebSocket();
 setInterval(refresh, 3000);
 setInterval(loadGames, 6000);
+setInterval(loadPlatforms, 8000);
 </script>
 </body>
 </html>

@@ -11,6 +11,7 @@ use crate::openrgb::{
     default_zone_descriptors, OpenRgbClient, ZoneInfo, ZoneTarget, DEFAULT_ZONES, HOST_AURA_DEVICE,
     KEYBOARD_ZONE,
 };
+use crate::platforms::publish_platform_frame;
 use crate::razer::RazerDirectMouse;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -320,6 +321,12 @@ impl Fleet {
         }
         if mouse_updated {
             self.push_mouse_frame_locked(&mut st, mode == SmoothMode::InstantMode);
+        }
+        if let Some(kbd) = st.zone_cache.get(&KEYBOARD_ZONE) {
+            let ambient = st.zone_cache.get(&7).map(|v| v.as_slice()).unwrap_or(&[]);
+            let exhaust = st.zone_cache.get(&8).map(|v| v.as_slice()).unwrap_or(&[]);
+            let ram = st.zone_cache.get(&0).map(|v| v.as_slice()).unwrap_or(&[]);
+            publish_platform_frame(kbd, ambient, exhaust, ram);
         }
     }
 

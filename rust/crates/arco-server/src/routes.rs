@@ -17,21 +17,22 @@ use std::time::Duration;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use arco_core::{
-    runtime_temp_file, AudioState, AuthManager, Color, PairedDevice, PairingManager,
-    TrackMetadata,
+    runtime_temp_file, AudioState, AuthManager, Color, NetworkLedTarget, PairedDevice,
+    PairingManager, TrackMetadata,
 };
 use arco_effects::{get_themes_list, list_effects, EffectEngine};
 use arco_games::{GameProfile, GamesManager};
 use arco_hid::{
-    get_bridge_health, get_controller_config, get_controller_status, get_exhaust_status,
-    get_keyboard_brightness, read_copilot_ptt_state, read_latch_state, save_controller_config,
-    send_copilot_service_action, set_active_game_theme, set_copilot_control_config,
-    set_keyboard_brightness_full, simulate_controller_event, synthesize_game_theme,
-    update_exhaust_partial,
+    delete_network_target, get_bridge_health, get_controller_config, get_controller_status,
+    get_exhaust_status, get_keyboard_brightness, get_platforms_status, read_copilot_ptt_state,
+    read_latch_state, save_controller_config, send_copilot_service_action, set_active_game_theme,
+    set_copilot_control_config, set_keyboard_brightness_full, simulate_controller_event,
+    synthesize_game_theme, trigger_platforms_rescan, update_exhaust_partial,
+    update_platforms_config, upsert_network_target, PlatformConfigPatch,
 };
 use arco_media::{
     clear_music_art_cache, enrich_track_now, get_music_art_cache_stats, get_music_full_status,
-    update_music_config, MusicConfigPatch,
+    modify_music_extra_colors, update_music_config, MusicConfigPatch,
 };
 use arco_weather::{compute_stormglass, get_semaphore_pose, text_to_morse, WeatherAlert, WeatherConfig, WeatherData, WeatherManager};
 
@@ -124,6 +125,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/brightness", get(handle_brightness_get).post(handle_brightness_set))
         .route("/controller", get(handle_controller_get).post(handle_controller_set))
         .route("/areas", get(handle_areas_get))
+        .route("/platforms", get(handle_platforms_get).post(handle_platforms_set))
+        .route("/platforms/network", post(handle_platforms_network_upsert))
+        .route("/platforms/network/{name}", delete(handle_platforms_network_delete))
+        .route("/platforms/rescan", post(handle_platforms_rescan))
         .route("/system/shutdown", post(handle_system_shutdown))
         .route("/devices", get(handle_list_devices))
         .route("/devices/{id}", delete(handle_revoke_device))
@@ -583,26 +588,79 @@ async fn handle_track_get(State(st): State<Arc<AppState>>) -> Json<TrackMetadata
 
 #[derive(Deserialize)]
 struct PaletteReq {
+    #[serde(default)]
     palette: Vec<String>,
     #[serde(default)]
     apply_mode: String,
+    #[serde(default)]
+    mode: String,
 }
 
 async fn handle_palette_push(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PaletteReq>,
 ) -> Response {
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if matches!(mode.as_str(), "add" | "remove" | "set" | "clear") {
+        return match modify_music_extra_colors(&mode, &req.palette) {
+            Ok(status) => Json(serde_json::to_value(status).unwrap_or(Value::Null)).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+        };
+    }
     if req.palette.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"empty palette array"}))).into_response();
     }
+    let cols: Vec<Color> = req.palette.iter().filter_map(|h| Color::try_from_hex(h)).collect();
+    if cols.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"no valid hex colors"}))).into_response();
+    }
+    let norm_pal: Vec<String> = cols.iter().map(|c| c.to_hex()).collect();
+    let mut hi_src = cols[0];
+    let mut hi_score = 0.0f64;
+    for c in &cols {
+        let (_, s, v) = c.to_hsv_unit();
+        let sc = s * 0.65 + v * 0.35;
+        if sc > hi_score {
+            hi_score = sc;
+            hi_src = *c;
+        }
+    }
+    let (hh, hs, hv) = hi_src.to_hsv_unit();
+    let highlight = Color::from_hsv_unit(hh, hs.clamp(0.45, 1.0), hv.max(0.94));
+    let mut spec_cols = Vec::with_capacity(20);
+    let mut spec_top_cols = Vec::with_capacity(20);
+    for i in 0..20 {
+        let base = if cols.len() == 1 {
+            cols[0]
+        } else {
+            let pos = (i as f64 / 19.0) * (cols.len() - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(cols.len() - 1);
+            cols[lo].blend(cols[hi], pos - lo as f64)
+        };
+        let top = base.blend(highlight, 0.50);
+        spec_cols.push(base.to_hex());
+        spec_top_cols.push(top.to_hex());
+    }
     let mut meta = st.engine.get_track_metadata();
-    meta.palette = req.palette.clone();
+    meta.palette = norm_pal.clone();
+    meta.highlight_hex = highlight.to_hex();
+    meta.spectrum_cols = spec_cols;
+    meta.spectrum_top_cols = spec_top_cols;
+    meta.art_source = "manual".to_string();
     st.engine.push_track_metadata(meta.clone());
     if req.apply_mode == "ambient" {
         let _ = st.engine.start("album_art_ambient", &[]);
     }
     st.ws_hub.broadcast_track_changed(&meta);
-    Json(json!({"ok": true, "palette": req.palette})).into_response()
+    Json(json!({
+        "ok": true,
+        "palette": norm_pal,
+        "highlight_hex": meta.highlight_hex,
+        "spectrum_cols": meta.spectrum_cols,
+        "spectrum_top_cols": meta.spectrum_top_cols,
+    }))
+    .into_response()
 }
 
 async fn handle_music_status() -> Json<Value> {
@@ -1259,6 +1317,35 @@ async fn handle_areas_get(State(st): State<Arc<AppState>>) -> Json<Value> {
         "controller": get_controller_status(),
         "bridge_health": get_bridge_health(),
     }))
+}
+
+async fn handle_platforms_get() -> Json<Value> {
+    Json(serde_json::to_value(get_platforms_status()).unwrap_or(Value::Null))
+}
+
+async fn handle_platforms_set(Json(patch): Json<PlatformConfigPatch>) -> Response {
+    match update_platforms_config(patch) {
+        Ok(st) => Json(serde_json::to_value(st).unwrap_or(Value::Null)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn handle_platforms_network_upsert(Json(target): Json<NetworkLedTarget>) -> Response {
+    match upsert_network_target(target) {
+        Ok(st) => Json(serde_json::to_value(st).unwrap_or(Value::Null)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn handle_platforms_network_delete(Path(name): Path<String>) -> Response {
+    match delete_network_target(&name) {
+        Ok(st) => Json(serde_json::to_value(st).unwrap_or(Value::Null)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn handle_platforms_rescan() -> Json<Value> {
+    Json(serde_json::to_value(trigger_platforms_rescan()).unwrap_or(Value::Null))
 }
 
 async fn handle_system_shutdown(State(st): State<Arc<AppState>>) -> Json<Value> {

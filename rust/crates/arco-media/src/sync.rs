@@ -105,6 +105,12 @@ pub struct MusicConfigPatch {
     pub auto_music_mode: Option<bool>,
     pub auto_gain: Option<bool>,
     pub pause_deadband_sec: Option<f64>,
+    pub extra_colors: Option<Vec<String>>,
+    pub color_motion: Option<String>,
+    pub color_motion_speed: Option<f64>,
+    pub auto_expand_palette: Option<bool>,
+    pub blend_theme: Option<String>,
+    pub blend_theme_mix: Option<f64>,
     pub trigger_mode: Option<String>,
     pub selected_theme: Option<String>,
     pub preferred_device_name: Option<String>,
@@ -431,6 +437,10 @@ pub fn get_music_full_status() -> MusicFullStatus {
     }
 }
 
+pub fn get_music_audio_config() -> AudioConfig {
+    get_audio_config()
+}
+
 pub fn update_music_config(patch: MusicConfigPatch) -> anyhow::Result<MusicFullStatus> {
     let mut cfg = get_audio_config();
     if let Some(v) = patch.capture_source { cfg.capture_source = v; }
@@ -440,6 +450,12 @@ pub fn update_music_config(patch: MusicConfigPatch) -> anyhow::Result<MusicFullS
     if let Some(v) = patch.auto_music_mode { cfg.auto_music_mode = v; }
     if let Some(v) = patch.auto_gain { cfg.auto_gain = v; }
     if let Some(v) = patch.pause_deadband_sec { cfg.pause_deadband_sec = v; }
+    if let Some(v) = patch.extra_colors { cfg.extra_colors = v; }
+    if let Some(v) = patch.color_motion { cfg.color_motion = v; }
+    if let Some(v) = patch.color_motion_speed { cfg.color_motion_speed = v; }
+    if let Some(v) = patch.auto_expand_palette { cfg.auto_expand_palette = v; }
+    if let Some(v) = patch.blend_theme { cfg.blend_theme = v; }
+    if let Some(v) = patch.blend_theme_mix { cfg.blend_theme_mix = v; }
     if let Some(v) = patch.trigger_mode { cfg.trigger_mode = v; }
     if let Some(v) = patch.selected_theme { cfg.selected_theme = v; }
     if let Some(v) = patch.preferred_device_name { cfg.preferred_device_name = Some(v); }
@@ -451,11 +467,46 @@ pub fn update_music_config(patch: MusicConfigPatch) -> anyhow::Result<MusicFullS
     Ok(get_music_full_status())
 }
 
+pub fn modify_music_extra_colors(mode: &str, colors: &[String]) -> anyhow::Result<MusicFullStatus> {
+    let mut cfg = get_audio_config();
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "add" => {
+            for raw in colors {
+                if let Some(c) = arco_core::Color::try_from_hex(raw) {
+                    let hx = c.to_hex();
+                    if !cfg.extra_colors.contains(&hx) {
+                        cfg.extra_colors.push(hx);
+                    }
+                }
+            }
+        }
+        "remove" => {
+            let remove_set: HashSet<String> = colors
+                .iter()
+                .filter_map(|raw| arco_core::Color::try_from_hex(raw).map(|c| c.to_hex()))
+                .collect();
+            cfg.extra_colors.retain(|hx| !remove_set.contains(hx));
+        }
+        "set" => {
+            cfg.extra_colors = colors
+                .iter()
+                .filter_map(|raw| arco_core::Color::try_from_hex(raw).map(|c| c.to_hex()))
+                .collect();
+        }
+        "clear" => {
+            cfg.extra_colors.clear();
+        }
+        other => anyhow::bail!("unsupported palette mode: {other}"),
+    }
+    let _ = save_audio_config(cfg)?;
+    Ok(get_music_full_status())
+}
+
 pub fn extract_palette_from_image_bytes(bytes: &[u8]) -> Option<Vec<String>> {
     extract_album_art_colors_from_bytes(bytes).map(|c| c.palette)
 }
 
-const HTTP_USER_AGENT: &str = "arcobocconotto/3.2.0 (https://github.com/sworrl/arcobocconotto)";
+const HTTP_USER_AGENT: &str = "arcobocconotto/3.3.0 (https://github.com/sworrl/arcobocconotto)";
 
 fn encode_q(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
