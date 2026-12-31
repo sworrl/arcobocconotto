@@ -315,11 +315,31 @@ pub fn run_tray() -> Result<()> {
     let _ = menu.append(&m_restart);
     let _ = menu.append(&m_quit);
 
-    let tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("arcobocconotto RGB Lighting Controller")
-        .with_icon(load_tray_icon())
-        .build()?;
+    let mut tray_opt = None;
+    let mut last_tray_err = None;
+    for attempt in 0..10 {
+        match TrayIconBuilder::new()
+            .with_tooltip("arcobocconotto RGB Lighting Controller")
+            .with_icon(load_tray_icon())
+            .build()
+        {
+            Ok(ic) => {
+                tray_opt = Some(ic);
+                break;
+            }
+            Err(e) => {
+                last_tray_err = Some(e);
+                if attempt < 9 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+    let tray_icon = match tray_opt {
+        Some(ic) => ic,
+        None => return Err(last_tray_err.unwrap().into()),
+    };
+    tray_icon.set_menu(Some(Box::new(menu)));
 
     let (tx_ui, rx_ui) = std::sync::mpsc::channel::<TrayUiUpdate>();
     let cached_cfg: Arc<Mutex<Option<CliConfig>>> = Arc::new(Mutex::new(load_cli_config().ok()));

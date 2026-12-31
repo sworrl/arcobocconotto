@@ -148,6 +148,30 @@ fn default_blend_theme_mix() -> f64 {
     0.35
 }
 
+fn default_underlying_theme_mix() -> f64 {
+    0.72
+}
+
+fn default_game_music_fusion() -> String {
+    "full".to_string()
+}
+
+fn default_game_music_trigger() -> String {
+    "any_audio".to_string()
+}
+
+fn default_game_music_spectrum_mix() -> f64 {
+    0.52
+}
+
+fn default_game_music_beat_mix() -> f64 {
+    0.70
+}
+
+fn default_game_music_palette_mix() -> f64 {
+    0.35
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub capture_source: String,
@@ -171,6 +195,20 @@ pub struct AudioConfig {
     pub blend_theme: String,
     #[serde(default = "default_blend_theme_mix")]
     pub blend_theme_mix: f64,
+    #[serde(default = "default_true")]
+    pub auto_adopt_underlying_theme: bool,
+    #[serde(default = "default_underlying_theme_mix")]
+    pub underlying_theme_mix: f64,
+    #[serde(default = "default_game_music_fusion")]
+    pub game_music_fusion: String,
+    #[serde(default = "default_game_music_trigger")]
+    pub game_music_trigger: String,
+    #[serde(default = "default_game_music_spectrum_mix")]
+    pub game_music_spectrum_mix: f64,
+    #[serde(default = "default_game_music_beat_mix")]
+    pub game_music_beat_mix: f64,
+    #[serde(default = "default_game_music_palette_mix")]
+    pub game_music_palette_mix: f64,
     pub trigger_mode: String,
     pub selected_theme: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +239,13 @@ impl Default for AudioConfig {
             auto_expand_palette: true,
             blend_theme: String::new(),
             blend_theme_mix: default_blend_theme_mix(),
+            auto_adopt_underlying_theme: true,
+            underlying_theme_mix: default_underlying_theme_mix(),
+            game_music_fusion: default_game_music_fusion(),
+            game_music_trigger: default_game_music_trigger(),
+            game_music_spectrum_mix: default_game_music_spectrum_mix(),
+            game_music_beat_mix: default_game_music_beat_mix(),
+            game_music_palette_mix: default_game_music_palette_mix(),
             trigger_mode: "play".to_string(),
             selected_theme: "music_spectrum".to_string(),
             preferred_device_name: None,
@@ -265,6 +310,32 @@ impl AudioConfig {
             self.blend_theme_mix = 0.35;
         }
         self.blend_theme_mix = self.blend_theme_mix.clamp(0.0, 1.0);
+        if !self.underlying_theme_mix.is_finite() {
+            self.underlying_theme_mix = default_underlying_theme_mix();
+        }
+        self.underlying_theme_mix = self.underlying_theme_mix.clamp(0.0, 1.0);
+        self.game_music_fusion = match self.game_music_fusion.trim().to_ascii_lowercase().as_str() {
+            "full" | "spectrum_overlay" | "beat_mechanics" | "zone_split" | "off" => {
+                self.game_music_fusion.trim().to_ascii_lowercase()
+            }
+            _ => "full".to_string(),
+        };
+        self.game_music_trigger = match self.game_music_trigger.trim().to_ascii_lowercase().as_str() {
+            "any_audio" | "media_only" => self.game_music_trigger.trim().to_ascii_lowercase(),
+            _ => "any_audio".to_string(),
+        };
+        if !self.game_music_spectrum_mix.is_finite() {
+            self.game_music_spectrum_mix = default_game_music_spectrum_mix();
+        }
+        self.game_music_spectrum_mix = self.game_music_spectrum_mix.clamp(0.0, 1.0);
+        if !self.game_music_beat_mix.is_finite() {
+            self.game_music_beat_mix = default_game_music_beat_mix();
+        }
+        self.game_music_beat_mix = self.game_music_beat_mix.clamp(0.0, 1.0);
+        if !self.game_music_palette_mix.is_finite() {
+            self.game_music_palette_mix = default_game_music_palette_mix();
+        }
+        self.game_music_palette_mix = self.game_music_palette_mix.clamp(0.0, 1.0);
         if self.trigger_mode != "open" && self.trigger_mode != "play" {
             self.trigger_mode = "play".to_string();
         }
@@ -607,6 +678,25 @@ mod tests {
         assert!(cfg.auto_expand_palette);
         assert_eq!(cfg.blend_theme, "");
         assert!((cfg.blend_theme_mix - 0.35).abs() < 1e-6);
+        assert!(cfg.auto_adopt_underlying_theme);
+        assert!((cfg.underlying_theme_mix - 0.72).abs() < 1e-6);
+        assert_eq!(cfg.game_music_fusion, "full");
+        assert_eq!(cfg.game_music_trigger, "any_audio");
+        assert!((cfg.game_music_spectrum_mix - 0.52).abs() < 1e-6);
+        assert!((cfg.game_music_beat_mix - 0.70).abs() < 1e-6);
+        assert!((cfg.game_music_palette_mix - 0.35).abs() < 1e-6);
+
+        cfg.game_music_fusion = "weird_mode".into();
+        cfg.game_music_trigger = "nope".into();
+        cfg.game_music_spectrum_mix = 2.5;
+        cfg.game_music_beat_mix = -0.3;
+        cfg.game_music_palette_mix = f64::NAN;
+        cfg.sanitize();
+        assert_eq!(cfg.game_music_fusion, "full");
+        assert_eq!(cfg.game_music_trigger, "any_audio");
+        assert!((cfg.game_music_spectrum_mix - 1.0).abs() < 1e-6);
+        assert!((cfg.game_music_beat_mix - 0.0).abs() < 1e-6);
+        assert!((cfg.game_music_palette_mix - 0.35).abs() < 1e-6);
 
         cfg.extra_colors = vec![
             "#00f0ff".into(),
@@ -621,6 +711,7 @@ mod tests {
         cfg.color_motion_speed = 9.0;
         cfg.blend_theme = " OFF ".into();
         cfg.blend_theme_mix = 1.7;
+        cfg.underlying_theme_mix = f64::NAN;
         cfg.sanitize();
 
         assert_eq!(cfg.extra_colors.len(), 12);
@@ -630,5 +721,9 @@ mod tests {
         assert!((cfg.color_motion_speed - 3.0).abs() < 1e-6);
         assert_eq!(cfg.blend_theme, "");
         assert!((cfg.blend_theme_mix - 1.0).abs() < 1e-6);
+        assert!((cfg.underlying_theme_mix - 0.72).abs() < 1e-6);
+        cfg.underlying_theme_mix = 2.4;
+        cfg.sanitize();
+        assert!((cfg.underlying_theme_mix - 1.0).abs() < 1e-6);
     }
 }

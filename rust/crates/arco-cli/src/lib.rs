@@ -170,14 +170,18 @@ Usage:
   rgbctl list                            List all registered effects and themes
   rgbctl status                          Show full rig status (hardware, weather, game, music)
   rgbctl notify [color] [--style S] [--zones Z] [--duration MS]
-  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|deadband|trigger|theme|cache|palette|motion|speed|expand|blend]
+  rgbctl music [status|source|device|sensitivity|beat|gate|auto|auto_gain|adopt|deadband|trigger|theme|cache|palette|motion|speed|expand|blend|fusion]
+    adopt   <on|off> [mix_pct]
     palette [status|add <HEX...>|remove <HEX...>|set <HEX...>|clear]
     motion  <static|drift|beat_shift|reactive>
     speed   <0.1..3.0>
     expand  <on|off>
     blend   <theme_id|off> [mix_pct]
+    fusion  <full|spectrum_overlay|beat_mechanics|zone_split|off>
+    fusion_trigger <any_audio|media_only>
+    fusion_mix <spectrum_pct> [beat_pct] [palette_pct]
   rgbctl weather [status|alert|clear]
-  rgbctl games [list|scan|preview|roms|screen]
+  rgbctl games [list|scan|preview|roms|screen|fusion]
   rgbctl platforms [status|rescan|enable|disable|openrgb|net]
     enable|disable <wooting|qmk|razer_chroma|steelseries|linux_sysfs>
     openrgb <add|remove> <host:port>
@@ -401,6 +405,15 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                     }
                     let (_, body) = call_api(&cfg, "POST", "/api/games/settings", Some(serde_json::to_vec(&Value::Object(m))?)).await?;
                     print_pretty_json(&body);
+                }
+                "fusion" | "game_fusion" | "game_music_fusion" => {
+                    let mode = args.get(2).map(|s| s.to_lowercase()).ok_or_else(|| {
+                        anyhow!("usage: rgbctl games fusion <full|spectrum_overlay|beat_mechanics|zone_split|off>")
+                    })?;
+                    let payload = serde_json::to_vec(&json!({ "game_music_fusion": mode }))?;
+                    let (_, body) = call_api(&cfg, "POST", "/api/music/config", Some(payload)).await?;
+                    print_pretty_json(&body);
+                    return Ok(());
                 }
                 _ => {
                     let (_, body) = call_api(&cfg, "GET", "/api/games", None).await?;
@@ -636,6 +649,9 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                             "auto_expand_palette": v.pointer("/config/auto_expand_palette").cloned().unwrap_or(json!(true)),
                             "blend_theme": v.pointer("/config/blend_theme").cloned().unwrap_or(json!("")),
                             "blend_theme_mix": v.pointer("/config/blend_theme_mix").cloned().unwrap_or(json!(0.35)),
+                            "auto_adopt_underlying_theme": v.pointer("/config/auto_adopt_underlying_theme").cloned().unwrap_or(json!(true)),
+                            "underlying_theme_mix": v.pointer("/config/underlying_theme_mix").cloned().unwrap_or(json!(0.72)),
+                            "auto_music_underlying_theme": v.pointer("/auto_music_underlying_theme").cloned().unwrap_or(json!("")),
                             "track_palette": v.pointer("/track/palette").cloned().unwrap_or(json!([])),
                             "highlight_hex": v.pointer("/track/highlight_hex").cloned().unwrap_or(json!("")),
                             "art_source": v.pointer("/track/art_source").cloned().unwrap_or(json!("")),
@@ -676,6 +692,16 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                     let on = matches!(args[2].to_lowercase().as_str(), "on" | "true" | "1" | "yes" | "enable" | "enabled");
                     json!({"auto_music_mode": on})
                 }
+                "adopt" | "auto_adopt" | "underlying" if args.len() > 2 => {
+                    let on = matches!(args[2].to_lowercase().as_str(), "on" | "true" | "1" | "yes" | "enable" | "enabled");
+                    if let Some(raw_m) = args.get(3) {
+                        let n = raw_m.trim_end_matches('%').parse::<f64>()?;
+                        let mix = (if n > 1.0 { n / 100.0 } else { n }).clamp(0.0, 1.0);
+                        json!({"auto_adopt_underlying_theme": on, "underlying_theme_mix": mix})
+                    } else {
+                        json!({"auto_adopt_underlying_theme": on})
+                    }
+                }
                 "deadband" | "pause_deadband" if args.len() > 2 => json!({"pause_deadband_sec": args[2].parse::<f64>()?}),
                 "motion" | "color_motion" if args.len() > 2 => json!({"color_motion": args[2].to_lowercase()}),
                 "speed" | "motion_speed" | "color_motion_speed" if args.len() > 2 => json!({"color_motion_speed": args[2].parse::<f64>()?}),
@@ -693,6 +719,23 @@ pub async fn run_cli_async(args: &[String]) -> Result<()> {
                     } else {
                         json!({"blend_theme": theme_id})
                     }
+                }
+                "fusion" | "game_music_fusion" if args.len() > 2 => json!({"game_music_fusion": args[2].to_lowercase()}),
+                "fusion_trigger" | "game_music_trigger" if args.len() > 2 => json!({"game_music_trigger": args[2].to_lowercase()}),
+                "fusion_mix" | "game_music_mix" if args.len() > 2 => {
+                    let parse_pct = |raw: &str| -> Result<f64> {
+                        let n = raw.trim_end_matches('%').parse::<f64>()?;
+                        Ok((if n > 1.0 { n / 100.0 } else { n }).clamp(0.0, 1.0))
+                    };
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("game_music_spectrum_mix".into(), json!(parse_pct(&args[2])?));
+                    if let Some(b) = args.get(3) {
+                        obj.insert("game_music_beat_mix".into(), json!(parse_pct(b)?));
+                    }
+                    if let Some(p) = args.get(4) {
+                        obj.insert("game_music_palette_mix".into(), json!(parse_pct(p)?));
+                    }
+                    Value::Object(obj)
                 }
                 "trigger" if args.len() > 2 => json!({"trigger_mode": args[2].to_lowercase()}),
                 "theme" if args.len() > 2 => json!({"selected_theme": args[2].to_lowercase()}),

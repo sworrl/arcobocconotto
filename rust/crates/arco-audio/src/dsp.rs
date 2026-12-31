@@ -324,9 +324,9 @@ impl Analyzer {
         }
 
         let beat_decay = (-dt / 0.11).exp();
-        let hit_decay = (-dt / 0.09).exp();
-        let band_decay = (-dt / 0.12).exp();
-        let band20_decay = (-dt / 0.075).exp();
+        let hit_decay = (-dt / 0.075).exp();
+        let band_decay = (-dt / 0.095).exp();
+        let band20_decay = (-dt / 0.062).exp();
         let level_decay = (-dt / 0.14).exp();
 
         a.env_beat *= beat_decay;
@@ -485,7 +485,7 @@ impl Analyzer {
             let frame_body_floor_db = sorted[5];
 
             let sens_clamped = sens.clamp(0.5, 2.2);
-            let min_span_db = (20.0 / sens_clamped).clamp(14.0, 26.0);
+            let min_span_db = (18.0 / sens_clamped).clamp(13.0, 24.0);
             let max_span_db = (42.0 / sens_clamped).clamp(24.0, 50.0);
 
             if !a.spec_settled {
@@ -500,7 +500,7 @@ impl Analyzer {
             }
             a.spec_ceil_db = a.spec_ceil_db.clamp(-32.0, 6.0);
 
-            let target_floor_db = (frame_body_floor_db - 3.5)
+            let target_floor_db = (frame_body_floor_db - 2.5)
                 .clamp(a.spec_ceil_db - max_span_db, a.spec_ceil_db - min_span_db);
             if !a.spec_settled {
                 a.spec_floor_db = target_floor_db;
@@ -529,9 +529,10 @@ impl Analyzer {
         let boost_clamped = boost.clamp(0.5, 1.8);
         for b in 0..20 {
             let norm = ((band_db[b] - floor_db) / dyn_range_db).clamp(0.0, 1.0);
-            let flux_b = (norm - a.prev_band20[b]).max(0.0);
-            a.prev_band20[b] = norm;
-            band20_cur[b] = (norm + flux_b * 0.14 * boost_clamped).clamp(0.0, 1.0).powf(1.12);
+            let gated = ((norm - 0.06) / 0.94).clamp(0.0, 1.0);
+            let flux_b = (gated - a.prev_band20[b]).max(0.0);
+            a.prev_band20[b] = gated;
+            band20_cur[b] = (gated.powf(1.28) + flux_b * 0.24 * boost_clamped).clamp(0.0, 1.0);
         }
 
         let (mut flux_tot, mut flux_kick, mut flux_snare, mut flux_hihat) = (0.0, 0.0, 0.0, 0.0);
@@ -602,7 +603,7 @@ impl Analyzer {
         }
         for b in 0..20 {
             if band20_cur[b] >= a.env_bands20[b] {
-                a.env_bands20[b] = a.env_bands20[b] * 0.12 + band20_cur[b] * 0.88;
+                a.env_bands20[b] = a.env_bands20[b] * 0.08 + band20_cur[b] * 0.92;
             } else {
                 a.env_bands20[b] = a.env_bands20[b] * band20_decay + band20_cur[b] * (1.0 - band20_decay);
             }

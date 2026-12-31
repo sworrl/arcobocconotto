@@ -683,93 +683,97 @@ impl GamesManager {
     }
 
     pub fn poll_once(&self, coord: &Arc<dyn GameEffectCoordinator>) {
-        let cfg = self.cfg.read().unwrap().clone();
-        let mut detected_game: Option<(String, String, String, String, String, String, String, String, String, u32, String)> = None;
+        let mut detected_game: Option<(String, String, String, String, String, String, String, String, String, u32, String, String)> = None;
+        let auto_restore;
 
-        if cfg.auto_game_mode {
-            let procs = list_running_processes();
-            let windows = list_visible_windows();
-            let steam_app = read_steam_running_appid();
+        {
+            let cfg = self.cfg.read().unwrap();
+            auto_restore = cfg.auto_restore;
+            if cfg.auto_game_mode {
+                let procs = list_running_processes();
+                let mut windows_opt: Option<Vec<(u32, String)>> = None;
+                let steam_app = read_steam_running_appid();
 
-            // 1. Check Steam registry RunningAppID first
-            if let Some(ref aid) = steam_app {
-                let sid = format!("steam_{aid}");
-                if let Some(p) = cfg.profiles.get(&sid) {
-                    if p.enabled {
-                        let (matched_pid, matched_exe) = procs
-                            .iter()
-                            .find(|pr| p.executables.iter().any(|ex| ex.eq_ignore_ascii_case(&pr.exe_name)))
-                            .map(|pr| (pr.pid, pr.exe_name.clone()))
-                            .unwrap_or_default();
-                        detected_game = Some((p.id.clone(), p.name.clone(), p.platform.clone(), p.kind.clone(), p.category.clone(), String::new(), String::new(), String::new(), p.effect.clone(), matched_pid, matched_exe));
+                // 1. Check Steam registry RunningAppID first
+                if let Some(ref aid) = steam_app {
+                    let sid = format!("steam_{aid}");
+                    if let Some(p) = cfg.profiles.get(&sid) {
+                        if p.enabled {
+                            let (matched_pid, matched_exe) = procs
+                                .iter()
+                                .find(|pr| p.executables.iter().any(|ex| ex.eq_ignore_ascii_case(&pr.exe_name)))
+                                .map(|pr| (pr.pid, pr.exe_name.clone()))
+                                .unwrap_or_default();
+                            detected_game = Some((p.id.clone(), p.name.clone(), p.platform.clone(), p.kind.clone(), p.category.clone(), String::new(), String::new(), String::new(), p.effect.clone(), matched_pid, matched_exe, p.steam_app_id.clone()));
+                        }
                     }
                 }
-            }
 
-            // 2. Check Emulators + PEB cmdline / window title + ROM index
-            if detected_game.is_none() {
-                for proc in &procs {
-                    if is_ignored_process(&proc.exe_lower) { continue; }
-                    if let Some(emu) = KNOWN_EMULATORS.iter().find(|e| e.executables.iter().any(|ex| ex.eq_ignore_ascii_case(&proc.exe_name))) {
-                        let win_t = windows.iter().find(|w| w.0 == proc.pid).map(|w| w.1.clone()).unwrap_or_default();
-                        let (mut rom_title, sys_hint) = parse_emulator_window_title(emu, &win_t);
-                        if rom_title.is_empty() {
-                            if let Some(rp) = extract_rom_path_from_cmdline(&proc.cmdline) {
-                                rom_title = clean_rom_title(&rp);
+                // 2. Check Emulators + PEB cmdline / window title + ROM index
+                if detected_game.is_none() {
+                    for proc in &procs {
+                        if is_ignored_process(&proc.exe_lower) { continue; }
+                        if let Some(emu) = KNOWN_EMULATORS.iter().find(|e| e.executables.iter().any(|ex| ex.eq_ignore_ascii_case(&proc.exe_name))) {
+                            let windows = windows_opt.get_or_insert_with(list_visible_windows);
+                            let win_t = windows.iter().find(|w| w.0 == proc.pid).map(|w| w.1.clone()).unwrap_or_default();
+                            let (mut rom_title, sys_hint) = parse_emulator_window_title(emu, &win_t);
+                            if rom_title.is_empty() {
+                                if let Some(rp) = extract_rom_path_from_cmdline(&proc.cmdline) {
+                                    rom_title = clean_rom_title(&rp);
+                                }
                             }
-                        }
-                        let mut name = emu.name.to_string();
-                        let mut plat = emu.platform.to_string();
-                        let mut sys_col = sys_hint.clone();
-                        let mut pid_id = emu.id.to_string();
-                        if !rom_title.is_empty() {
-                            let rom_map = self.rom_by_stem.read().unwrap();
-                            let found = rom_map.get(&format!("{sys_hint}|{}", rom_title.to_lowercase()))
-                                .or_else(|| rom_map.get(&rom_title.to_lowercase()));
-                            if let Some(r) = found {
-                                name = r.name.clone();
-                                sys_col = r.system.clone();
-                            } else {
-                                name = rom_title.clone();
+                            let mut name = emu.name.to_string();
+                            let mut plat = emu.platform.to_string();
+                            let mut sys_col = sys_hint.clone();
+                            let mut pid_id = emu.id.to_string();
+                            if !rom_title.is_empty() {
+                                let rom_map = self.rom_by_stem.read().unwrap();
+                                let found = rom_map.get(&format!("{sys_hint}|{}", rom_title.to_lowercase()))
+                                    .or_else(|| rom_map.get(&rom_title.to_lowercase()));
+                                if let Some(r) = found {
+                                    name = r.name.clone();
+                                    sys_col = r.system.clone();
+                                } else {
+                                    name = rom_title.clone();
+                                }
+                                plat = if sys_col.is_empty() { emu.platform.to_string() } else { sys_col.clone() };
+                                pid_id = format!("emu_{}", sanitize_id(&format!("{plat}_{name}")));
                             }
-                            plat = if sys_col.is_empty() { emu.platform.to_string() } else { sys_col.clone() };
-                            pid_id = format!("emu_{}", sanitize_id(&format!("{plat}_{name}")));
+                            let th = synthesize_context_theme(&pid_id, &name, &plat, "game", "Retro & Emulation");
+                            detected_game = Some((pid_id, name, plat, "game".to_string(), th.category.clone(), sys_col, emu.name.to_string(), rom_title, th.recommended_effect, proc.pid, proc.exe_name.clone(), String::new()));
+                            break;
                         }
-                        let th = synthesize_context_theme(&pid_id, &name, &plat, "game", "Retro & Emulation");
-                        detected_game = Some((pid_id, name, plat, "game".to_string(), th.category.clone(), sys_col, emu.name.to_string(), rom_title, th.recommended_effect, proc.pid, proc.exe_name.clone()));
-                        break;
                     }
                 }
-            }
 
-            // 3. Match installed game profiles by executable name
-            if detected_game.is_none() {
-                'outer: for proc in &procs {
-                    if is_ignored_process(&proc.exe_lower) { continue; }
-                    for p in cfg.profiles.values() {
-                        if !p.enabled || p.kind == "app" || p.kind == "emulator" { continue; }
-                        if p.executables.iter().any(|e| e.eq_ignore_ascii_case(&proc.exe_name)) {
-                            detected_game = Some((p.id.clone(), p.name.clone(), p.platform.clone(), p.kind.clone(), p.category.clone(), String::new(), String::new(), String::new(), p.effect.clone(), proc.pid, proc.exe_name.clone()));
-                            break 'outer;
+                // 3. Match installed game profiles by executable name
+                if detected_game.is_none() {
+                    'outer: for proc in &procs {
+                        if is_ignored_process(&proc.exe_lower) { continue; }
+                        for p in cfg.profiles.values() {
+                            if !p.enabled || p.kind == "app" || p.kind == "emulator" { continue; }
+                            if p.executables.iter().any(|e| e.eq_ignore_ascii_case(&proc.exe_name)) {
+                                detected_game = Some((p.id.clone(), p.name.clone(), p.platform.clone(), p.kind.clone(), p.category.clone(), String::new(), String::new(), String::new(), p.effect.clone(), proc.pid, proc.exe_name.clone(), p.steam_app_id.clone()));
+                                break 'outer;
+                            }
                         }
                     }
                 }
             }
         }
 
-        if let Some((gid, gname, plat, kind, cat, csys, emu, rom, eff, pid, pname)) = detected_game {
+        if let Some((gid, gname, plat, kind, cat, csys, emu, rom, eff, pid, pname, steam_app_id)) = detected_game {
             let need_switch = {
                 let a = self.active.lock().unwrap();
                 !a.running || a.game_id != gid
             };
             if need_switch {
                 let mut th = synthesize_context_theme(&gid, &gname, &plat, &kind, &cat);
-                let steam_aid = cfg
-                    .profiles
-                    .get(&gid)
-                    .map(|p| p.steam_app_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| gid.strip_prefix("steam_"));
+                let steam_aid = if !steam_app_id.is_empty() {
+                    Some(steam_app_id.as_str())
+                } else {
+                    gid.strip_prefix("steam_")
+                };
                 if let Some(aid) = steam_aid {
                     enrich_theme_with_steam_artwork(&mut th, aid);
                 }
@@ -821,42 +825,46 @@ impl GamesManager {
         };
         if let Some(prev) = prev_to_restore {
             set_active_game_theme(synthesize_context_theme("default", "System Idle", "desktop", "app", ""));
-            if cfg.auto_restore && !prev.is_empty() {
+            if auto_restore && !prev.is_empty() {
                 coord.start_effect(&prev);
             }
             coord.on_game_status_changed(self.get_active_status());
         }
 
         // 4. Foreground application awareness
-        if !cfg.auto_app_mode || cfg.app_switch_style == APP_SWITCH_OFF {
-            return;
-        }
-        let Some(fg) = foreground_window_process() else { return };
-        if is_ignored_process(&fg.exe_lower) {
-            return;
-        }
-        let app_prof = cfg
-            .profiles
-            .values()
-            .find(|p| p.enabled && p.executables.iter().any(|e| e.eq_ignore_ascii_case(&fg.exe_name)))
-            .cloned()
-            .unwrap_or_else(|| {
-                let clean = fg.exe_name.trim_end_matches(".exe").trim_end_matches(".EXE");
-                let id = format!("app_{}", sanitize_id(clean));
-                let th = synthesize_context_theme(&id, clean, "app", "app", "");
-                GameProfile {
-                    id,
-                    name: clean.to_string(),
-                    platform: "app".to_string(),
-                    kind: "app".to_string(),
-                    category: th.category.clone(),
-                    effect: th.recommended_effect.clone(),
-                    generative_theme: th,
-                    enabled: true,
-                    auto_detected: true,
-                    ..Default::default()
-                }
-            });
+        let (app_switch_style, fg, app_prof) = {
+            let cfg = self.cfg.read().unwrap();
+            if !cfg.auto_app_mode || cfg.app_switch_style == APP_SWITCH_OFF {
+                return;
+            }
+            let Some(fg) = foreground_window_process() else { return };
+            if is_ignored_process(&fg.exe_lower) {
+                return;
+            }
+            let prof = cfg
+                .profiles
+                .values()
+                .find(|p| p.enabled && p.executables.iter().any(|e| e.eq_ignore_ascii_case(&fg.exe_name)))
+                .cloned();
+            (cfg.app_switch_style.clone(), fg, prof)
+        };
+        let app_prof = app_prof.unwrap_or_else(|| {
+            let clean = fg.exe_name.trim_end_matches(".exe").trim_end_matches(".EXE");
+            let id = format!("app_{}", sanitize_id(clean));
+            let th = synthesize_context_theme(&id, clean, "app", "app", "");
+            GameProfile {
+                id,
+                name: clean.to_string(),
+                platform: "app".to_string(),
+                kind: "app".to_string(),
+                category: th.category.clone(),
+                effect: th.recommended_effect.clone(),
+                generative_theme: th,
+                enabled: true,
+                auto_detected: true,
+                ..Default::default()
+            }
+        });
 
         let (prev_app_id, prev_title, was_running) = {
             let a = self.active.lock().unwrap();
@@ -889,7 +897,7 @@ impl GamesManager {
                 a.generative_theme = th;
                 a.clone()
             };
-            if cfg.app_switch_style == APP_SWITCH_FULL {
+            if app_switch_style == APP_SWITCH_FULL {
                 let cur = coord.current_effect();
                 if !cur.starts_with("music_") && cur != "album_art_ambient" && cur != "audio_push" {
                     coord.start_effect(&app_prof.effect);
@@ -912,7 +920,7 @@ impl GamesManager {
             std::thread::sleep(Duration::from_millis(1850));
             while !stop_c.load(Ordering::Relaxed) {
                 me_poll.poll_once(&coord);
-                std::thread::sleep(Duration::from_millis(850));
+                std::thread::sleep(Duration::from_millis(2000));
             }
         });
         stop

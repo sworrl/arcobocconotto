@@ -111,6 +111,13 @@ pub struct MusicConfigPatch {
     pub auto_expand_palette: Option<bool>,
     pub blend_theme: Option<String>,
     pub blend_theme_mix: Option<f64>,
+    pub auto_adopt_underlying_theme: Option<bool>,
+    pub underlying_theme_mix: Option<f64>,
+    pub game_music_fusion: Option<String>,
+    pub game_music_trigger: Option<String>,
+    pub game_music_spectrum_mix: Option<f64>,
+    pub game_music_beat_mix: Option<f64>,
+    pub game_music_palette_mix: Option<f64>,
     pub trigger_mode: Option<String>,
     pub selected_theme: Option<String>,
     pub preferred_device_name: Option<String>,
@@ -130,6 +137,8 @@ pub struct MusicFullStatus {
     pub audio_endpoints: Vec<AudioEndpointInfo>,
     pub music_themes: &'static [MusicThemeDef],
     pub cache_stats: MusicArtCacheStats,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_music_underlying_theme: String,
 }
 
 #[derive(Clone, Default)]
@@ -186,6 +195,23 @@ enum AutoMusicAction {
 
 static AUTO_MUSIC: LazyLock<Mutex<AutoMusicState>> = LazyLock::new(|| Mutex::new(AutoMusicState::default()));
 
+pub fn get_auto_music_underlying_theme() -> Option<String> {
+    let am = AUTO_MUSIC.lock().unwrap();
+    if am.active
+        && !am.return_effect.is_empty()
+        && !is_transient_effect(&am.return_effect)
+        && !is_dedicated_music_effect(&am.return_effect)
+    {
+        Some(am.return_effect.clone())
+    } else {
+        None
+    }
+}
+
+fn is_game_effect(eff: &str) -> bool {
+    eff.starts_with("game_") || eff == "controller_hud"
+}
+
 fn pick_restore_effect(saved: &str, fallback: &str) -> String {
     if !saved.is_empty() && !is_transient_effect(saved) && !is_dedicated_music_effect(saved) {
         saved.to_string()
@@ -213,6 +239,14 @@ fn evaluate_auto_music(
         return None;
     }
     if cur_eff.starts_with("notify_") {
+        return None;
+    }
+    if is_game_effect(cur_eff) {
+        // Keep the running game active so Game + Music Fusion layers both together.
+        // Never mark suppressed so exiting the game hands off cleanly to music if still playing.
+        state.active = false;
+        state.idle_since = None;
+        state.suppressed_until_idle = false;
         return None;
     }
     if !cfg.auto_music_mode {
@@ -434,6 +468,7 @@ pub fn get_music_full_status() -> MusicFullStatus {
         audio_endpoints: eps,
         music_themes: MUSIC_THEMES,
         cache_stats: get_music_art_cache_stats(),
+        auto_music_underlying_theme: get_auto_music_underlying_theme().unwrap_or_default(),
     }
 }
 
@@ -456,6 +491,13 @@ pub fn update_music_config(patch: MusicConfigPatch) -> anyhow::Result<MusicFullS
     if let Some(v) = patch.auto_expand_palette { cfg.auto_expand_palette = v; }
     if let Some(v) = patch.blend_theme { cfg.blend_theme = v; }
     if let Some(v) = patch.blend_theme_mix { cfg.blend_theme_mix = v; }
+    if let Some(v) = patch.auto_adopt_underlying_theme { cfg.auto_adopt_underlying_theme = v; }
+    if let Some(v) = patch.underlying_theme_mix { cfg.underlying_theme_mix = v; }
+    if let Some(v) = patch.game_music_fusion { cfg.game_music_fusion = v; }
+    if let Some(v) = patch.game_music_trigger { cfg.game_music_trigger = v; }
+    if let Some(v) = patch.game_music_spectrum_mix { cfg.game_music_spectrum_mix = v; }
+    if let Some(v) = patch.game_music_beat_mix { cfg.game_music_beat_mix = v; }
+    if let Some(v) = patch.game_music_palette_mix { cfg.game_music_palette_mix = v; }
     if let Some(v) = patch.trigger_mode { cfg.trigger_mode = v; }
     if let Some(v) = patch.selected_theme { cfg.selected_theme = v; }
     if let Some(v) = patch.preferred_device_name { cfg.preferred_device_name = Some(v); }
@@ -1464,5 +1506,67 @@ mod tests {
         // Blackout ("off") is never woken
         assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(10), true, true, true, "music_spectrum", &cfg, "off", "aurora", &mut st), None);
         assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(15), true, false, false, "music_spectrum", &cfg, "off", "aurora", &mut st), None);
+    }
+
+    #[test]
+    fn auto_music_yields_to_active_games_and_resumes_on_exit() {
+        let cfg = AudioConfig::default();
+        let mut st = AutoMusicState::default();
+        let t0 = Instant::now();
+
+        // 1. Starting Spotify while a game is running keeps the game active (fusion handles music).
+        assert_eq!(
+            evaluate_auto_music(t0, true, true, true, "music_spectrum", &cfg, "game_generative", "weather_metrics", &mut st),
+            None
+        );
+
+        // 2. Starting music, launching a game mid-song, then exiting back to weather_metrics while still playing
+        // immediately resumes music_spectrum (not stuck suppressed).
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(1), true, true, true, "music_spectrum", &cfg, "weather_metrics", "weather_metrics", &mut st),
+            Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string()))
+        );
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(2), true, true, true, "music_spectrum", &cfg, "game_generative", "weather_metrics", &mut st),
+            None
+        );
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(3), true, true, true, "music_spectrum", &cfg, "weather_metrics", "weather_metrics", &mut st),
+            Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string()))
+        );
+
+        // 3. Exiting game when Spotify is paused stays on weather_metrics.
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(4), true, false, false, "music_spectrum", &cfg, "game_generative", "weather_metrics", &mut st),
+            None
+        );
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(5), true, false, false, "music_spectrum", &cfg, "weather_metrics", "weather_metrics", &mut st),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_music_tracks_underlying_dynamic_theme_while_active() {
+        let cfg = AudioConfig::default();
+        let mut st = AutoMusicState::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            evaluate_auto_music(t0, true, true, true, "music_spectrum", &cfg, "key_gravity_well", "weather_metrics", &mut st),
+            Some(AutoMusicAction::StartAutoMusic("music_spectrum".to_string()))
+        );
+        assert!(st.active);
+        assert_eq!(st.return_effect, "key_gravity_well");
+
+        // Pause -> deadband expires -> restores key_gravity_well and clears return_effect
+        assert_eq!(evaluate_auto_music(t0 + Duration::from_secs(1), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st), None);
+        assert_eq!(st.return_effect, "key_gravity_well");
+        assert_eq!(
+            evaluate_auto_music(t0 + Duration::from_secs(6), true, false, false, "music_spectrum", &cfg, "music_spectrum", "weather_metrics", &mut st),
+            Some(AutoMusicAction::RestoreTheme("key_gravity_well".to_string()))
+        );
+        assert!(!st.active);
+        assert!(st.return_effect.is_empty());
     }
 }

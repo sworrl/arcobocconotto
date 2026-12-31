@@ -13,6 +13,8 @@ use crate::dsp::{
 use arco_core::{AudioConfig, AudioState};
 
 static LAST_ACTIVE_RENDER: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_PEAK_PROBE: LazyLock<Mutex<(Instant, f64)>> =
+    LazyLock::new(|| Mutex::new((Instant::now() - Duration::from_secs(10), 0.0)));
 static CAPTURE_AUDIO_STATE: LazyLock<RwLock<AudioState>> = LazyLock::new(|| RwLock::new(AudioState::default()));
 
 pub fn get_capture_audio_state() -> AudioState {
@@ -87,7 +89,16 @@ pub fn has_active_playback_stream() -> bool {
     if cfg.capture_source == SOURCE_AUTO && get_track_clock_snapshot().is_playing {
         return true;
     }
-    let peak = imp::probe_render_peak();
+    let peak = {
+        let mut guard = LAST_PEAK_PROBE.lock().unwrap();
+        if guard.0.elapsed() >= Duration::from_millis(400) {
+            let p = imp::probe_render_peak();
+            *guard = (Instant::now(), p);
+            p
+        } else {
+            guard.1
+        }
+    };
     let mut last = LAST_ACTIVE_RENDER.lock().unwrap();
     if peak > 0.0004 {
         *last = Some(Instant::now());
@@ -523,9 +534,15 @@ mod imp {
             let src_start = cfg.capture_source.clone();
             let pref_start = cfg.preferred_device_name.clone();
             let mut accum_mono = Vec::with_capacity(4096);
+            let mut published_zero = false;
 
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(10));
+                let idle_silent = last_signal_at.elapsed() > Duration::from_millis(1500);
+                std::thread::sleep(if idle_silent {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_millis(10)
+                });
                 let live_cfg = get_audio_config();
                 if live_cfg.capture_source != src_start || live_cfg.preferred_device_name != pref_start {
                     break;
@@ -568,6 +585,7 @@ mod imp {
                     let f = analyzer.push_and_analyze(&accum_mono, wfx.sample_rate, is_mic, &live_cfg, backend_label);
                     if f.signal_detected || f.raw_peak >= 0.00025 {
                         last_signal_at = Instant::now();
+                        published_zero = false;
                         publish_audio_frame(f, &live_cfg, backend_label, &dev_info.name, wfx.sample_rate as i32, analyzer.estimated_bpm(), cached_eps.clone(), "");
                         continue;
                     }
@@ -575,6 +593,7 @@ mod imp {
                 if live_cfg.capture_source == SOURCE_AUTO && last_signal_at.elapsed() > Duration::from_millis(1200) {
                     let snap = get_track_clock_snapshot();
                     if snap.is_playing {
+                        published_zero = false;
                         let mut pos = snap.position_ms;
                         if pos > 0 || snap.duration_ms > 0 {
                             if let Some(at) = snap.updated_at {
@@ -586,8 +605,14 @@ mod imp {
                         continue;
                     }
                 }
-                let decay = analyzer.push_and_analyze(&[], wfx.sample_rate, is_mic, &live_cfg, backend_label);
-                publish_audio_frame(decay, &live_cfg, backend_label, &dev_info.name, wfx.sample_rate as i32, analyzer.estimated_bpm(), cached_eps.clone(), "");
+                if !published_zero {
+                    let decay = analyzer.push_and_analyze(&[], wfx.sample_rate, is_mic, &live_cfg, backend_label);
+                    let settled_silent = decay.level <= 0.0001 && decay.raw_peak <= 0.0001;
+                    publish_audio_frame(decay, &live_cfg, backend_label, &dev_info.name, wfx.sample_rate as i32, analyzer.estimated_bpm(), cached_eps.clone(), "");
+                    if settled_silent {
+                        published_zero = true;
+                    }
+                }
             }
             let _ = unsafe { client.Stop() };
         }

@@ -5,19 +5,60 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-use arco_core::Color;
-use arco_hid::{update_controller_rig_palette, Fleet, KEYBOARD_ZONE};
+use arco_core::{is_dedicated_music_effect, AudioConfig, Color};
+use arco_hid::{get_active_game_theme, get_exhaust_status, update_controller_rig_palette, Fleet, KEYBOARD_ZONE};
 use arco_media::{
-    current_audio_state_for_effects, get_global_track_metadata, get_music_audio_config,
-    get_rich_audio_snapshot, MUSIC_THEMES,
+    current_audio_state_for_effects, get_auto_music_underlying_theme, get_global_track_metadata,
+    get_music_audio_config, get_rich_audio_snapshot, MUSIC_THEMES,
 };
+use arco_weather::get_global_weather_data;
 
-use crate::engine::current_engine_audio_merged;
-use crate::themes::ALL_THEMES;
+use crate::engine::{current_engine_audio_merged, current_last_non_music_effect};
+use crate::game_profiles::GAME_TACTICAL_THEMES;
+use crate::key_tracker::{ensure_key_tracker_started, snapshot_reactive_keys, ReactiveSnapshot};
+use crate::modifiers::ModifierDriver;
+use crate::reactive::{
+    add_color, is_classic_reactive_theme, render_classic_reactive_cell, REACTIVE_THEMES,
+};
+use crate::reactive_touch::{
+    is_extra_touch_theme, render_extra_touch_cell, FluidPondSim, WildfireSim,
+};
+use crate::themes::{blend_palette, MotionType, ALL_THEMES};
+use crate::weather::interpolate_thermal_spectrum;
 
 const MUSIC_INTERVAL_MS: u64 = 16;
+const MUSIC_IDLE_INTERVAL_MS: u64 = 65;
 const WATERFALL_SUB: usize = 10;
 const WATERFALL_ROWS: usize = 6 * WATERFALL_SUB + 12;
+
+#[inline]
+fn contrast_curve(v: f64, floor: f64, gamma: f64) -> f64 {
+    if v <= floor {
+        0.0
+    } else {
+        ((v - floor) / (1.0 - floor)).clamp(0.0, 1.0).powf(gamma)
+    }
+}
+
+#[inline]
+fn black_gate(c: Color, min_ch: u8) -> Color {
+    if c.r.max(c.g).max(c.b) < min_ch {
+        Color::BLACK
+    } else {
+        c
+    }
+}
+
+fn next_music_wait(active: bool, last_active: &mut Instant, now: Instant, tail_active: bool) -> Duration {
+    if active {
+        *last_active = now;
+    }
+    if active || tail_active || now.duration_since(*last_active) < Duration::from_millis(1500) {
+        Duration::from_millis(MUSIC_INTERVAL_MS)
+    } else {
+        Duration::from_millis(MUSIC_IDLE_INTERVAL_MS)
+    }
+}
 
 static SMOOTH_SPEC: LazyLock<Mutex<(Vec<[f64; 3]>, Instant)>> =
     LazyLock::new(|| Mutex::new((Vec::new(), Instant::now())));
@@ -25,6 +66,9 @@ static COLOR_MOTION_STATE: LazyLock<Mutex<DynamicColorState>> =
     LazyLock::new(|| Mutex::new(DynamicColorState::new()));
 static LAST_CTRL_PUSH: LazyLock<Mutex<Instant>> =
     LazyLock::new(|| Mutex::new(Instant::now() - Duration::from_secs(1)));
+static MUSIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static ADOPT_BLEND_WEIGHT: LazyLock<Mutex<(f64, Instant)>> =
+    LazyLock::new(|| Mutex::new((0.0, Instant::now())));
 
 struct DynamicColorState {
     drift_phase: f64,
@@ -83,25 +127,106 @@ fn sample_ring_20(cols: &[Color; 20], pos: f64) -> Color {
     cols[i0].blend(cols[i1], p - p.floor())
 }
 
-fn resolve_theme_palette_colors(theme_id: &str) -> Option<Vec<Color>> {
-    let id = theme_id.trim().to_ascii_lowercase();
-    if id.is_empty() || id == "none" || id == "off" {
-        return None;
+fn is_underlying_keyword(id: &str) -> bool {
+    let low = id.trim().to_ascii_lowercase();
+    low == "underlying" || low == "auto"
+}
+
+fn resolve_active_underlying_theme(cfg: &AudioConfig) -> Option<String> {
+    if is_underlying_keyword(&cfg.blend_theme) {
+        return get_auto_music_underlying_theme().or_else(|| {
+            let prev = current_last_non_music_effect();
+            (!prev.is_empty() && !is_dedicated_music_effect(&prev) && prev != "off").then_some(prev)
+        });
     }
-    let hex_slice = MUSIC_THEMES
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(&id))
-        .map(|m| m.palette_hex)
-        .or_else(|| {
-            ALL_THEMES
-                .iter()
-                .find(|t| t.id.eq_ignore_ascii_case(&id))
-                .map(|t| t.palette_hex)
-        })?;
-    let all_cols: Vec<Color> = hex_slice
-        .iter()
-        .filter_map(|h| Color::try_from_hex(h))
-        .collect();
+    if cfg.auto_adopt_underlying_theme {
+        return get_auto_music_underlying_theme();
+    }
+    None
+}
+
+fn builtin_theme_palette_hex(id: &str) -> Option<&'static [&'static str]> {
+    let pal: &'static [&'static str] = match id {
+        "cyberpunk" => &["FFE600", "FF0055", "00F0FF", "05000F"],
+        "matrix" => &["00FF41", "DCFFDC", "008F11", "001A07"],
+        "synthwave" => &["FF007F", "00F0FF", "7A00FF", "FFE600"],
+        "aurora" => &["00FF7F", "00E5FF", "8A2BE2", "001A33"],
+        "supernova" => &["FFFFFF", "FF4500", "9900FF", "FF0066"],
+        "abyss" => &["00558F", "00FFCC", "002244", "000B29"],
+        "magma" => &["FF2200", "FF7700", "FFAA00", "220000"],
+        "ice_shard" => &["E0FFFF", "00BFFF", "87CEEB", "071A2B"],
+        "tokyo_pastel" => &["FF85A1", "A0E7E5", "B967FF", "FFF5B8"],
+        "candlelight" => &["FFAA33", "FF6600", "FFE088", "2E1404"],
+        "rainbow_wave" | "rainbow_chain" | "rainbow_chase" | "rainbow_coarse"
+        | "rainbow_stepped" | "rainbow_random" | "random_chase" | "random_chain" => {
+            &["FF0040", "FFAA00", "00FF66", "00BFFF", "9933FF"]
+        }
+        "glitch" | "hyper_strobe" => &["00F0FF", "FF0055", "FFE600", "FFFFFF"],
+        "pulse" => &["00F0FF", "8A2BE2", "FF007F"],
+        "firefly_chase" => &["FFD700", "ADFF2F", "00FFAA", "0B2018"],
+        "miku" | "miku_snake" | "miku_vocaloid" | "miku_diva" | "miku_concert"
+        | "hatsune_miku" => &["39C5BB", "FF69B4", "00F0FF", "FFFFFF"],
+        "argb_runner" | "fleet_runner" => &["00F0FF", "FF007F", "FFE600"],
+        _ => return None,
+    };
+    Some(pal)
+}
+
+fn resolve_weather_palette_colors(id: &str) -> Option<Vec<Color>> {
+    match id {
+        "weather_thunderstorm" => Some(vec![
+            Color::from_hex("3B82F6", Color::WHITE),
+            Color::from_hex("00F0FF", Color::WHITE),
+            Color::from_hex("E0F2FE", Color::WHITE),
+            Color::from_hex("1E1B4B", Color::BLACK),
+        ]),
+        "weather_blizzard" => Some(vec![
+            Color::from_hex("E0F7FF", Color::WHITE),
+            Color::from_hex("38BDF8", Color::WHITE),
+            Color::WHITE,
+            Color::from_hex("0C4A6E", Color::BLACK),
+        ]),
+        "weather_rain" => Some(vec![
+            Color::from_hex("00B4D8", Color::WHITE),
+            Color::from_hex("0077B6", Color::WHITE),
+            Color::from_hex("90E0EF", Color::WHITE),
+            Color::from_hex("03045E", Color::BLACK),
+        ]),
+        "weather_aurora_solar" => Some(vec![
+            Color::from_hex("00FF7F", Color::WHITE),
+            Color::from_hex("00E5FF", Color::WHITE),
+            Color::from_hex("9B5DE5", Color::WHITE),
+            Color::from_hex("FF00AA", Color::WHITE),
+        ]),
+        "weather_live" | "weather_metrics" | "weather_ambient" | "weather_continuous"
+        | "weather_semaphore" => {
+            let w = get_global_weather_data();
+            let thermal = interpolate_thermal_spectrum(w.current.temperature_f);
+            let sky = if w.celestial.is_sun_up {
+                if w.celestial.sun_altitude_deg <= 6.0 {
+                    Color::new(255, 120, 50)
+                } else {
+                    Color::new(0, 175, 255)
+                }
+            } else if w.celestial.sun_altitude_deg > -12.0 {
+                Color::new(95, 55, 195)
+            } else {
+                Color::new(50, 85, 210)
+            };
+            let humid_r = (w.current.humidity as f64 / 100.0).clamp(0.0, 1.0);
+            let accent = if humid_r > 0.5 {
+                thermal.blend(Color::new(0, 245, 195), (humid_r - 0.5) * 1.4)
+            } else {
+                thermal.blend(Color::new(255, 200, 80), (0.5 - humid_r) * 1.1)
+            };
+            let sg_col = Color::from_hex(&w.stormglass.color_hex, Color::new(0, 240, 255));
+            Some(vec![thermal, sky, accent, sg_col])
+        }
+        _ => None,
+    }
+}
+
+fn filter_bright_palette(all_cols: Vec<Color>) -> Option<Vec<Color>> {
     if all_cols.is_empty() {
         return None;
     }
@@ -114,6 +239,406 @@ fn resolve_theme_palette_colors(theme_id: &str) -> Option<Vec<Color>> {
         Some(bright)
     } else {
         Some(all_cols)
+    }
+}
+
+fn resolve_theme_palette_colors(theme_id: &str) -> Option<Vec<Color>> {
+    let id = theme_id.trim().to_ascii_lowercase();
+    if id.is_empty() || id == "none" || id == "off" || is_underlying_keyword(&id) {
+        return None;
+    }
+    if id == "game_generative" {
+        let gt = get_active_game_theme();
+        let art_cols: Vec<Color> = gt
+            .artwork_palette
+            .iter()
+            .filter_map(|h| Color::try_from_hex(h))
+            .collect();
+        let cols = if art_cols.len() >= 2 {
+            art_cols
+        } else if !gt.game_id.is_empty() {
+            gt.ambient_palette.to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some(res) = filter_bright_palette(cols) {
+            return Some(res);
+        }
+    }
+    if let Some(wcols) = resolve_weather_palette_colors(&id) {
+        return filter_bright_palette(wcols);
+    }
+    let hex_slice = MUSIC_THEMES
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&id))
+        .map(|m| m.palette_hex)
+        .or_else(|| {
+            ALL_THEMES
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(&id))
+                .map(|t| t.palette_hex)
+        })
+        .or_else(|| {
+            REACTIVE_THEMES
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(&id))
+                .map(|t| t.palette_hex)
+        })
+        .or_else(|| {
+            GAME_TACTICAL_THEMES
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(&id))
+                .map(|t| t.palette_hex)
+        })
+        .or_else(|| builtin_theme_palette_hex(&id))?;
+    let all_cols: Vec<Color> = hex_slice
+        .iter()
+        .filter_map(|h| Color::try_from_hex(h))
+        .collect();
+    filter_bright_palette(all_cols)
+}
+
+fn resolve_theme_motion(theme_id: &str) -> (MotionType, f64) {
+    let id = theme_id.trim().to_ascii_lowercase();
+    if let Some(t) = ALL_THEMES
+        .iter()
+        .chain(GAME_TACTICAL_THEMES.iter())
+        .find(|t| t.id.eq_ignore_ascii_case(&id))
+    {
+        return (t.motion, t.speed);
+    }
+    match id.as_str() {
+        "key_gravity_well" | "key_portal_warp" => (MotionType::Comet, 1.0),
+        "key_fluid_pond" | "key_biolum_tide" | "key_sakura_wind" | "key_zen_sand" => {
+            (MotionType::Wave, 0.85)
+        }
+        "key_wildfire" | "key_magma_fissure" | "key_supernova" | "key_heatmap" => {
+            (MotionType::Ember, 1.1)
+        }
+        "key_aurora_ribbon" | "aurora" | "weather_aurora_solar" => (MotionType::Aurora, 0.85),
+        "key_cyber_glitch" | "glitch" | "hyper_strobe" | "weather_thunderstorm" => {
+            (MotionType::StrobeGlitch, 1.2)
+        }
+        "key_matrix_rain" | "matrix" | "weather_rain" | "weather_blizzard" => {
+            (MotionType::Rain, 1.1)
+        }
+        "key_tesla_arc" | "key_radar_sweep" | "key_arcade_bomber" | "cyberpunk" => {
+            (MotionType::Chaser, 1.25)
+        }
+        "key_constellation" | "key_frost_shatter" | "key_fireworks" => (MotionType::Shimmer, 0.85),
+        "key_plasma_coil" | "key_sonar_ping" | "pulse" => (MotionType::Pulse, 1.0),
+        "candlelight" | "magma" => (MotionType::Ember, 0.85),
+        "weather_live" | "weather_metrics" | "weather_ambient" | "weather_continuous"
+        | "weather_semaphore" => (MotionType::Wave, 0.75),
+        _ => (MotionType::Wave, 0.95),
+    }
+}
+
+fn sample_dynamic_underlying_spectrum(
+    theme_id: &str,
+    t: f64,
+    s: MusicSample,
+) -> Option<SpectrumColorFrame> {
+    let pal_cols = resolve_theme_palette_colors(theme_id)?;
+    if pal_cols.is_empty() {
+        return None;
+    }
+    let (motion, speed) = resolve_theme_motion(theme_id);
+    let mt = t * speed * (0.85 + s.level * 0.65);
+    let hi_seed = derive_bright_highlight(&pal_cols);
+
+    let mut col_base = [Color::BLACK; 20];
+    let mut col_top = [Color::BLACK; 20];
+    let n = pal_cols.len() as f64;
+    for c in 0..20usize {
+        let u = c as f64 / 19.0;
+        let (phase, top_phase, top_boost) = match motion {
+            MotionType::Wave => (
+                mt * 0.65 + u * n * 1.1,
+                mt * 0.78 + u * n * 1.1 + 0.55,
+                0.38,
+            ),
+            MotionType::Chaser => (
+                mt * 1.45 - u * n * 1.4,
+                mt * 1.65 - u * n * 1.4 + 0.45,
+                0.48,
+            ),
+            MotionType::Breathing => (
+                mt * 0.40 + 0.35 * (mt * 0.7 + u * 2.4).sin() + u * n * 0.5,
+                mt * 0.48 + u * n * 0.6 + 0.4,
+                0.32,
+            ),
+            MotionType::Rain => (
+                mt * 1.10 + ((c as f64 * 1.73).sin() * 0.8 + 0.8) + u * n * 0.7,
+                mt * 1.35 + ((c as f64 * 1.73).cos() * 0.7 + 0.7),
+                0.52,
+            ),
+            MotionType::Comet => {
+                let d = ((u * 2.0 - 1.0).abs() * n * 1.2) - mt * 1.25;
+                (d, d + 0.55, 0.46)
+            }
+            MotionType::Shimmer => {
+                let tw = 0.5 + 0.5 * (mt * 1.9 + c as f64 * 1.3).sin();
+                (mt * 0.55 + u * n + tw * 0.6, mt * 0.65 + u * n + tw * 0.9, 0.42 + tw * 0.25)
+            }
+            MotionType::StrobeGlitch => {
+                let step = (mt * 2.6 + (c / 4) as f64 * 0.9).floor() * 0.65;
+                (step + u * n, step + u * n + 0.7, 0.56)
+            }
+            MotionType::Aurora => {
+                let cur = 0.5 + 0.5 * (mt * 0.55 + u * 4.5 + (mt * 0.3 + u * 2.2).cos()).sin();
+                (mt * 0.38 + cur * n, mt * 0.45 + cur * n + 0.65, 0.40)
+            }
+            MotionType::Ember => {
+                let heat = (0.5 + 0.5 * (mt * 1.1 + c as f64 * 0.7).sin()).powf(1.3);
+                (mt * 0.42 + (1.0 - heat) * n * 0.85, mt * 0.55 + heat * n * 0.5, 0.36 + heat * 0.28)
+            }
+            MotionType::Pulse => {
+                let sw = (0.5 + 0.5 * (mt * 1.35 - (u - 0.5).abs() * 3.8).sin()).powf(1.2);
+                (mt * 0.50 + u * n * 0.75 + sw * 0.55, mt * 0.62 + u * n * 0.75 + 0.6, 0.34 + sw * 0.30)
+            }
+        };
+        let b = blend_palette(&pal_cols, phase);
+        let t_raw = blend_palette(&pal_cols, top_phase);
+        col_base[c] = b;
+        col_top[c] = t_raw.blend(hi_seed, clamp01(top_boost + s.beat * 0.22));
+    }
+
+    let pal = [
+        col_base[0],
+        col_base[7],
+        col_base[14],
+        col_base[19].scale(0.28),
+    ];
+    let highlight = hi_seed.blend(Color::WHITE, clamp01(0.18 + s.kick * 0.28 + s.snare * 0.20));
+    Some(SpectrumColorFrame {
+        col_base,
+        col_top,
+        highlight,
+        pal,
+    })
+}
+
+fn step_adopt_blend_weight(active: bool, now: Instant) -> f64 {
+    let mut g = ADOPT_BLEND_WEIGHT.lock().unwrap();
+    let dt = now.duration_since(g.1).as_secs_f64().clamp(0.0, 1.0);
+    g.1 = now;
+    let target = if active { 1.0 } else { 0.0 };
+    let alpha = 1.0 - (-dt / 0.45).exp();
+    g.0 += (target - g.0) * alpha;
+    if !active && g.0 < 0.004 {
+        g.0 = 0.0;
+    } else if active && g.0 > 0.996 {
+        g.0 = 1.0;
+    }
+    g.0
+}
+
+fn build_idle_reactive_snapshot(now: Instant) -> ReactiveSnapshot {
+    ReactiveSnapshot {
+        now,
+        last_press: [[None; 21]; 6],
+        key_hue: [[0.0; 21]; 6],
+        heat: [[0.0; 21]; 6],
+        ripples: Vec::new(),
+        recent_trail: Vec::new(),
+        press_count: 0,
+        cursor_row: 2.5,
+        cursor_col: 9.5,
+        last_key_time: None,
+        last_mouse_click: None,
+        keys_per_sec: 0.0,
+        shift_held: false,
+        shift_side: 0,
+        caps_lock: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_reactive_layer_onto_kbd(
+    theme_id: &str,
+    kbuf: &mut [Color],
+    t: f64,
+    snap: &ReactiveSnapshot,
+    music_active: bool,
+    fluid_sim: &FluidPondSim,
+    wildfire_sim: &WildfireSim,
+    smooth_cpu: f64,
+    smooth_gpu: f64,
+) {
+    if kbuf.len() < 126 {
+        return;
+    }
+    let idle_snap = build_idle_reactive_snapshot(snap.now);
+    let classic = is_classic_reactive_theme(theme_id);
+    let extra = !classic && is_extra_touch_theme(theme_id);
+    if !classic && !extra {
+        return;
+    }
+    for row in 0..6usize {
+        for col in 0..21usize {
+            let idx = row * 21 + col;
+            let sim_val = match theme_id {
+                "key_fluid_pond" => fluid_sim.cell(row, col),
+                "key_wildfire" => wildfire_sim.cell(row, col),
+                _ => 0.0,
+            };
+            let (c_act, c_idle) = if classic {
+                let a = render_classic_reactive_cell(theme_id, row, col, t, snap, smooth_cpu, smooth_gpu)
+                    .unwrap_or(Color::BLACK);
+                let i = render_classic_reactive_cell(theme_id, row, col, t, &idle_snap, smooth_cpu, smooth_gpu)
+                    .unwrap_or(Color::BLACK);
+                (a, i)
+            } else {
+                let a = render_extra_touch_cell(theme_id, row, col, t, snap, sim_val);
+                let i = render_extra_touch_cell(theme_id, row, col, t, &idle_snap, 0.0);
+                (a, i)
+            };
+            if music_active {
+                let delta = black_gate(
+                    Color::new(
+                        c_act.r.saturating_sub(c_idle.r),
+                        c_act.g.saturating_sub(c_idle.g),
+                        c_act.b.saturating_sub(c_idle.b),
+                    ),
+                    14,
+                );
+                if !delta.is_black() {
+                    kbuf[idx] = add_color(kbuf[idx], delta);
+                }
+            } else {
+                kbuf[idx] = kbuf[idx].blend(c_act.scale(0.82), 0.72);
+            }
+        }
+    }
+}
+
+struct UnderlyingDynamicLayer {
+    base_music_id: &'static str,
+    active_theme: Option<String>,
+    fluid_sim: FluidPondSim,
+    wildfire_sim: WildfireSim,
+    last_temp_poll: Instant,
+    smooth_cpu: f64,
+    smooth_gpu: f64,
+    last_reactive_active: bool,
+}
+
+impl UnderlyingDynamicLayer {
+    fn new(base_music_id: &'static str) -> Self {
+        Self {
+            base_music_id,
+            active_theme: None,
+            fluid_sim: FluidPondSim::new(),
+            wildfire_sim: WildfireSim::new(),
+            last_temp_poll: Instant::now() - Duration::from_secs(5),
+            smooth_cpu: 50.0,
+            smooth_gpu: 46.0,
+            last_reactive_active: false,
+        }
+    }
+
+    fn sync_theme(&mut self, mods: &mut ModifierDriver) {
+        let cfg = get_music_audio_config();
+        let next = resolve_active_underlying_theme(&cfg);
+        if next != self.active_theme {
+            self.active_theme = next;
+        }
+        mods.set_theme(self.active_theme.as_deref().unwrap_or(self.base_music_id));
+        if let Some(id) = self.active_theme.as_deref() {
+            if is_classic_reactive_theme(id) || is_extra_touch_theme(id) {
+                ensure_key_tracker_started();
+            }
+        }
+    }
+
+    fn has_active_tail(&self) -> bool {
+        self.last_reactive_active || self.fluid_sim.is_active() || self.wildfire_sim.is_active()
+    }
+
+    fn composite_onto_zones(&mut self, zones: &mut HashMap<usize, Vec<Color>>, t: f64, s: MusicSample) {
+        let Some(ref id_owned) = self.active_theme else {
+            self.last_reactive_active = false;
+            return;
+        };
+        let id = id_owned.as_str();
+        if is_classic_reactive_theme(id) || is_extra_touch_theme(id) {
+            let snap = snapshot_reactive_keys();
+            if id == "key_fluid_pond" {
+                self.fluid_sim.step(t, &snap);
+            } else if id == "key_wildfire" {
+                self.wildfire_sim.step(t, &snap);
+            } else if id == "key_heatmap" && self.last_temp_poll.elapsed() >= Duration::from_millis(250) {
+                let ex = get_exhaust_status();
+                if ex.cpu_temp_c > 0.0 {
+                    self.smooth_cpu += (ex.cpu_temp_c - self.smooth_cpu) * 0.25;
+                }
+                if ex.gpu_temp_c > 0.0 {
+                    self.smooth_gpu += (ex.gpu_temp_c - self.smooth_gpu) * 0.25;
+                }
+                self.last_temp_poll = Instant::now();
+            }
+            if let Some(kbuf) = zones.get_mut(&KEYBOARD_ZONE) {
+                composite_reactive_layer_onto_kbd(
+                    id,
+                    kbuf,
+                    t,
+                    &snap,
+                    s.active,
+                    &self.fluid_sim,
+                    &self.wildfire_sim,
+                    self.smooth_cpu,
+                    self.smooth_gpu,
+                );
+            }
+            if let Some((ts, hue)) = snap.last_mouse_click {
+                let age = snap.now.duration_since(ts).as_secs_f64();
+                if (0.0..0.45).contains(&age) {
+                    let intensity = (1.0 - age / 0.45).powf(1.5);
+                    let burst = if age < 0.08 {
+                        Color::WHITE.blend(Color::from_hsv_unit(hue, 0.9, 1.0), age / 0.08)
+                    } else {
+                        Color::from_hsv_unit(hue, 0.95, 1.0)
+                    }
+                    .scale(intensity);
+                    for zi in 5..=7usize {
+                        if let Some(buf) = zones.get_mut(&zi) {
+                            for px in buf.iter_mut() {
+                                *px = add_color(*px, burst);
+                            }
+                        }
+                    }
+                }
+            }
+            self.last_reactive_active = !snap.ripples.is_empty()
+                || !snap.recent_trail.is_empty()
+                || snap
+                    .last_key_time
+                    .map(|ts| snap.now.duration_since(ts).as_secs_f64() < 3.5)
+                    .unwrap_or(false)
+                || snap
+                    .last_mouse_click
+                    .map(|(ts, _)| snap.now.duration_since(ts).as_secs_f64() < 3.5)
+                    .unwrap_or(false);
+        } else {
+            self.last_reactive_active = false;
+            if !s.active {
+                if let (Some(kbuf), Some(uf)) = (
+                    zones.get_mut(&KEYBOARD_ZONE),
+                    sample_dynamic_underlying_spectrum(id, t, s),
+                ) {
+                    for row in 0..6usize {
+                        for col in 0..21usize {
+                            let idx = row * 21 + col;
+                            if idx < kbuf.len() {
+                                let ambient = uf.col_base[col.min(19)].scale(0.38);
+                                kbuf[idx] = kbuf[idx].blend(ambient, 0.65);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -436,7 +961,7 @@ fn derive_bright_highlight(pal: &[Color]) -> Color {
     Color::from_hsv_unit(h, s.clamp(0.45, 1.0), v.max(0.94))
 }
 
-fn get_live_spectrum_colors(fallback: &[Color], s: MusicSample, now: Instant) -> SpectrumColorFrame {
+pub(crate) fn get_live_spectrum_colors(fallback: &[Color], s: MusicSample, now: Instant) -> SpectrumColorFrame {
     let meta = get_global_track_metadata();
     let cfg = get_music_audio_config();
     let fresh = meta.last_update.map(|u| (Utc::now() - u).num_hours() < 6).unwrap_or(false);
@@ -497,7 +1022,11 @@ fn get_live_spectrum_colors(fallback: &[Color], s: MusicSample, now: Instant) ->
         .iter()
         .filter_map(|h| Color::try_from_hex(h))
         .collect();
-    let theme_cols = resolve_theme_palette_colors(&cfg.blend_theme);
+    let theme_cols = if is_underlying_keyword(&cfg.blend_theme) {
+        None
+    } else {
+        resolve_theme_palette_colors(&cfg.blend_theme)
+    };
     apply_extra_colors_and_theme(
         &mut target_frame,
         &extra_cols,
@@ -549,7 +1078,30 @@ fn get_live_spectrum_colors(fallback: &[Color], s: MusicSample, now: Instant) ->
     col_top.copy_from_slice(&smoothed[20..40]);
     let hi = smoothed[40];
     let sm_pal = [smoothed[41], smoothed[42], smoothed[43], smoothed[44]];
-    let smoothed_frame = SpectrumColorFrame { col_base, col_top, highlight: hi, pal: sm_pal };
+    let mut smoothed_frame = SpectrumColorFrame { col_base, col_top, highlight: hi, pal: sm_pal };
+
+    let underlying_id = resolve_active_underlying_theme(&cfg);
+    let adopt_w = step_adopt_blend_weight(underlying_id.is_some(), now);
+    if let Some(ref uid) = underlying_id {
+        let base_mix = if is_underlying_keyword(&cfg.blend_theme) {
+            cfg.blend_theme_mix.max(cfg.underlying_theme_mix)
+        } else {
+            cfg.underlying_theme_mix
+        };
+        let eff_mix = (base_mix * adopt_w).clamp(0.0, 1.0);
+        if eff_mix > 0.005 {
+            if let Some(uf) = sample_dynamic_underlying_spectrum(uid, MUSIC_EPOCH.elapsed().as_secs_f64(), s) {
+                for c in 0..20 {
+                    smoothed_frame.col_base[c] = smoothed_frame.col_base[c].blend(uf.col_base[c], eff_mix);
+                    smoothed_frame.col_top[c] = smoothed_frame.col_top[c].blend(uf.col_top[c], eff_mix);
+                }
+                for i in 0..4 {
+                    smoothed_frame.pal[i] = smoothed_frame.pal[i].blend(uf.pal[i], eff_mix);
+                }
+                smoothed_frame.highlight = smoothed_frame.highlight.blend(uf.highlight, eff_mix * 0.85);
+            }
+        }
+    }
 
     apply_dynamic_color_motion(
         smoothed_frame,
@@ -581,51 +1133,57 @@ fn render_music_spectrum_frame(
             let idx = row * 21 + col;
             if !s.active {
                 if row == 5 {
-                    kbuf[idx] = col_base.scale(0.08 + 0.06 * (0.5 + 0.5 * (standby - col_ratio * 3.5).sin()));
+                    let sweep = (0.5 + 0.5 * (standby - col_ratio * 3.5).sin()).powf(5.0);
+                    if sweep > 0.35 {
+                        kbuf[idx] = black_gate(col_base.scale(sweep * 0.42), 12);
+                    }
                 }
                 continue;
             }
-            let mut c = if row == 5 {
-                col_base.scale(0.06 + s.level * 0.05 + kick_rip * 0.07)
+            let mut c = if row == 5 && bar_h <= 0.08 && s.kick > 0.48 {
+                col_base.scale(contrast_curve(kick_rip, 0.25, 1.4) * 0.45)
             } else {
                 Color::BLACK
             };
             if bar_h > from_bot {
-                let fill = clamp01(bar_h - from_bot).powf(1.30);
-                // Vertical gradient from cover column base up to bright cover column top (never dark pal[3]).
-                let mut bar_c = col_base.blend(col_top, (from_bot / 5.0).powf(1.15));
+                let fill = clamp01(bar_h - from_bot).powf(1.52);
+                let mut bar_c = col_base.scale(0.75).blend(col_top, (from_bot / 5.0).powf(1.10));
                 if bar_h - from_bot < 0.85 {
-                    bar_c = bar_c.blend(sc.highlight, (0.45 + s.beat * 0.35) * fill);
+                    bar_c = bar_c.blend(
+                        sc.highlight.blend(Color::WHITE, clamp01(0.18 + s.beat * 0.42)),
+                        clamp01((0.62 + s.beat * 0.35) * fill),
+                    );
                 }
                 c = c.blend(bar_c, fill);
             }
             if peaks[col] > 0.35 {
-                let cd = (peaks[col] - (from_bot + 0.5)).abs();
-                if cd < 0.50 {
-                    let w = (-(cd * cd) / 0.08).exp().max(1.0 - cd / 0.50);
-                    let cap_c = sc.highlight.blend(col_top, 0.30).blend(Color::WHITE, 0.25);
-                    c = c.blend(cap_c, w * 0.96);
+                let peak_y = peaks[col].min(5.55);
+                let cd = (peak_y - (from_bot + 0.5)).abs();
+                if cd < 0.42 {
+                    let w = (-(cd * cd) / 0.055).exp().max(1.0 - cd / 0.42);
+                    let cap_c = col_top.blend(sc.highlight, 0.25).blend(Color::WHITE, 0.38);
+                    c = c.blend(cap_c, w * 0.92);
                 }
             }
-            kbuf[idx] = c;
+            kbuf[idx] = black_gate(c, 12);
         }
     }
     kbuf
 }
 
 #[derive(Clone, Copy)]
-struct MusicSample {
-    level: f64,
-    beat: f64,
-    kick: f64,
-    snare: f64,
-    hihat: f64,
-    bass: f64,
-    mid: f64,
-    high: f64,
-    bands: [f64; 8],
-    bands20: [f64; 20],
-    active: bool,
+pub struct MusicSample {
+    pub level: f64,
+    pub beat: f64,
+    pub kick: f64,
+    pub snare: f64,
+    pub hihat: f64,
+    pub bass: f64,
+    pub mid: f64,
+    pub high: f64,
+    pub bands: [f64; 8],
+    pub bands20: [f64; 20],
+    pub active: bool,
 }
 
 fn clamp01(v: f64) -> f64 {
@@ -642,7 +1200,7 @@ fn interp_bands8(bands: &[f64; 8], pos01: f64) -> f64 {
     bands[idx] * (1.0 - frac) + bands[idx + 1] * frac
 }
 
-fn sample_music_frame() -> MusicSample {
+pub(crate) fn sample_music_frame() -> MusicSample {
     let a = current_engine_audio_merged(current_audio_state_for_effects);
     let r = get_rich_audio_snapshot();
     let lvl = a.level.max(r.level);
@@ -710,7 +1268,7 @@ fn sample_music_frame() -> MusicSample {
 /// Maps keyboard column `0..=20` onto the 20-band log FFT spectrum.
 /// Clevo uses columns `0..=19` (full bass-to-treble span without clipping hi-hats),
 /// while Redragon K762 PRO col 20 cleanly extends the top shimmer band.
-fn sample_col_band(s: &MusicSample, col: usize) -> f64 {
+pub(crate) fn sample_col_band(s: &MusicSample, col: usize) -> f64 {
     if col < 20 {
         s.bands20[col]
     } else {
@@ -718,7 +1276,7 @@ fn sample_col_band(s: &MusicSample, col: usize) -> f64 {
     }
 }
 
-fn step_gravity_peaks<const N: usize>(
+pub(crate) fn step_gravity_peaks<const N: usize>(
     targets: &[f64; N],
     peaks: &mut [f64; N],
     vel: &mut [f64; N],
@@ -744,7 +1302,7 @@ fn get_live_music_palette(fallback: &[Color], s: MusicSample, now: Instant) -> V
     get_live_spectrum_colors(fallback, s, now).pal.to_vec()
 }
 
-fn sync_peripherals_with_highlight(
+pub(crate) fn sync_peripherals_with_highlight(
     fleet: &Fleet,
     kbuf: Vec<Color>,
     pal: &[Color],
@@ -784,59 +1342,61 @@ fn sync_peripherals_with_highlight(
             .map(|i| {
                 let u = i as f64 / denom;
                 if zi <= 3 {
-                    let bv = s.bands[(zi * 2) % 8];
-                    let fill = clamp01((bv * 1.25 + s.beat * 0.35) - u * 0.78);
+                    let bv = contrast_curve(s.bands[(zi * 2) % 8], 0.06, 1.32);
+                    let fill = contrast_curve(bv * 1.25 + s.beat * 0.42 - u * 0.82, 0.06, 1.25);
                     let (c1, c2) = (pal[zi % pal.len()], pal[(zi + 1) % pal.len()]);
                     if s.active {
-                        let mut col = c1.scale(0.10).blend(c1.blend(c2, u), clamp01(fill * 1.35));
-                        if s.kick > 0.45 && u < 0.35 {
-                            col = col.blend(highlight, s.kick * 0.55);
+                        let mut col = Color::BLACK.blend(c1.blend(c2, u), clamp01(fill * 1.35));
+                        if s.kick > 0.42 && u < 0.38 {
+                            col = col.blend(highlight, clamp01(s.kick * 0.72));
                         }
-                        col
+                        black_gate(col, 12)
                     } else {
-                        c1.blend(c2, u).scale(0.16)
+                        c1.blend(c2, u).scale(0.10)
                     }
                 } else if zi == 8 || zi == 10 {
                     let (bval, hit) = if zi == 10 {
-                        (s.snare.max(s.high), s.snare.max(s.hihat * 0.8))
+                        (contrast_curve(s.snare.max(s.high), 0.06, 1.30), s.snare.max(s.hihat * 0.85))
                     } else {
-                        (s.bass, s.kick)
+                        (contrast_curve(s.bass, 0.06, 1.30), s.kick)
                     };
                     let c_base = if zi == 10 && pal.len() >= 2 { pal[1] } else { pal[0] };
                     if s.active {
-                        let amp = clamp01(0.12 + bval * 0.88 + hit * 0.45);
-                        c_base.scale(amp).blend(highlight, clamp01(hit * 0.75 * (1.0 - u * 0.4)))
+                        let amp = clamp01(bval * 1.05 + hit * 0.55);
+                        let col = c_base.scale(amp).blend(highlight, clamp01(hit * 0.82 * (1.0 - u * 0.4)));
+                        black_gate(col, 12)
                     } else {
-                        c_base.scale(0.16)
+                        c_base.scale(0.10)
                     }
                 } else if zi == 4 {
                     let (c0, c1) = (pal[0], pal[1.min(pal.len() - 1)]);
-                    let wave = 0.5 + 0.5 * (u * 5.0 - now_s * 3.33).sin();
+                    let wave = (0.5 + 0.5 * (u * 5.0 - now_s * 3.33).sin()).powf(1.6);
                     let bri = if s.active {
-                        clamp01(0.18 + s.level * 0.70 + s.kick * 0.35)
+                        clamp01(0.04 + contrast_curve(s.level, 0.05, 1.25) * 0.85 + s.kick * 0.45)
                     } else {
-                        0.16
+                        0.10
                     };
-                    c0.blend(c1, wave).scale(bri)
+                    black_gate(c0.blend(c1, wave).scale(bri), 12)
                 } else if (5..=7).contains(&zi) {
                     let c = pal[(zi - 5) % pal.len()];
                     if s.active {
-                        let amp = clamp01(0.18 + s.level * 0.68 + s.snare * 0.45 + s.beat * 0.25);
-                        c.scale(amp).blend(highlight, clamp01(s.beat * 0.35))
+                        let amp = clamp01(0.02 + contrast_curve(s.level, 0.05, 1.25) * 0.82 + s.snare * 0.55 + s.beat * 0.32);
+                        black_gate(c.scale(amp).blend(highlight, clamp01(s.beat * 0.48)), 12)
                     } else {
-                        c.scale(0.16)
+                        c.scale(0.10)
                     }
                 } else {
                     let (c, c2) = (pal[zi % pal.len()], pal[(zi + 1) % pal.len()]);
-                    let bv = s.bands[(zi + 2) % 8];
-                    let phase = 0.5 + 0.5 * (u * std::f64::consts::PI * 2.0 + now_s * 4.54).sin();
+                    let bv = contrast_curve(s.bands[(zi + 2) % 8], 0.06, 1.32);
+                    let phase = (0.5 + 0.5 * (u * std::f64::consts::PI * 2.0 + now_s * 4.54).sin()).powf(1.5);
                     if s.active {
-                        let bri = clamp01(0.14 + bv * 0.75 + s.beat * 0.35);
-                        c.blend(c2, phase)
+                        let bri = clamp01(0.03 + bv * 0.90 + s.beat * 0.42);
+                        let col = c.blend(c2, phase)
                             .scale(bri)
-                            .blend(highlight, clamp01(s.hihat * 0.42 * phase))
+                            .blend(highlight, clamp01(s.hihat * 0.58 * phase));
+                        black_gate(col, 12)
                     } else {
-                        c.blend(c2, phase).scale(0.14)
+                        c.blend(c2, phase).scale(0.10)
                     }
                 }
             })
@@ -880,41 +1440,56 @@ pub async fn run_music_effect(name: &str, cancel: watch::Receiver<bool>, fleet: 
 
 async fn run_album_art_ambient(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(10);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("album_art_ambient");
+    let mut underlying = UnderlyingDynamicLayer::new("album_art_ambient");
     let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                t += 0.025 + s.level * 0.095 + s.kick * 0.05;
+                t += (1.5 + s.level * 5.8 + s.kick * 3.2) * dt * mods.speed_mult();
                 let mut kbuf = vec![Color::BLACK; 126];
                 for row in 0..6usize {
                     let rf = row as f64 / 5.0;
                     for col in 0..21usize {
                         let cf = col.min(19) as f64 / 19.0;
-                        let band = sample_col_band(&s, col);
+                        let band = contrast_curve(sample_col_band(&s, col), 0.08, 1.32);
                         let dist_c = ((cf - 0.5) * 1.8).hypot((rf - 0.5) * 1.2);
                         let w1 = 0.5 + 0.5 * (cf * 3.4 - t * 0.95 + rf * 1.8).sin();
-                        let w2 = 0.5 + 0.5 * (dist_c * 5.5 - t * 1.3 - s.kick * 2.1).cos();
-                        let mut c = pal[0].blend(pal[1], w1).blend(pal[2], w2 * 0.62);
+                        let w2 = (0.5 + 0.5 * (dist_c * 5.5 - t * 1.3 - s.kick * 2.4).cos()).powf(1.8);
+                        let mut c = pal[0].blend(pal[1], w1).blend(pal[2], w2 * 0.68);
                         if s.active {
-                            let ripple = (-((dist_c * 4.0) - (t * 2.4) % 3.8).powi(2) * 4.0).exp() * s.kick;
-                            let bri = clamp01(0.18 + band * 0.68 + s.level * 0.30 + ripple * 0.50);
-                            c = pal[3].scale(0.18).blend(c.scale(bri), clamp01(0.45 + band * 0.65 + s.beat * 0.35));
-                            if s.hihat > 0.45 && row == 0 {
-                                c = c.blend(Color::WHITE, s.hihat * 0.38);
+                            let ripple = (-((dist_c * 4.0) - (t * 2.4).rem_euclid(3.8)).powi(2) * 5.5).exp() * s.kick;
+                            let energy = contrast_curve(band * 0.72 + w2 * 0.40 + ripple * 0.65, 0.14, 1.40);
+                            c = Color::BLACK.blend(c, energy);
+                            if ripple > 0.25 {
+                                c = c.blend(Color::WHITE, clamp01(ripple * 0.55));
+                            }
+                            if s.hihat > 0.36 && row == 0 {
+                                c = c.blend(Color::WHITE, clamp01(s.hihat * 0.68));
                             }
                         } else {
-                            c = c.scale(0.18 + 0.10 * w2);
+                            let idle = contrast_curve(w2 * 0.55, 0.26, 2.0);
+                            c = c.scale(idle * 0.48);
                         }
-                        kbuf[row * 21 + col] = c;
+                        kbuf[row * 21 + col] = black_gate(c, 12);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays(&zones);
+                wait = next_music_wait(s.active, &mut last_active, now, mods.is_active() || underlying.has_active_tail());
             }
         }
     }
@@ -922,34 +1497,48 @@ async fn run_album_art_ambient(mut cancel: watch::Receiver<bool>, fleet: Arc<Fle
 
 async fn run_music_spectrum(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(0);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_spectrum");
+    let mut underlying = UnderlyingDynamicLayer::new("music_spectrum");
     let mut peaks = [0.0f64; 21];
     let mut peak_vel = [0.0f64; 21];
     let mut peak_hold = [Instant::now(); 21];
+    let mut prev_b = [0.0f64; 21];
     let mut standby = 0.0f64;
-    let dt = MUSIC_INTERVAL_MS as f64 / 1000.0;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let sc = get_live_spectrum_colors(&def_pal, s, now);
-                standby += 0.045;
+                standby += 2.8 * dt * mods.speed_mult();
                 let mut bar_heights = [0.0f64; 21];
                 for col in 0..21usize {
                     let bv = sample_col_band(&s, col);
+                    let flux = (bv - prev_b[col]).max(0.0);
+                    prev_b[col] = bv;
                     bar_heights[col] = if s.active {
-                        (bv * 6.0).clamp(0.0, 6.0)
+                        (contrast_curve(bv, 0.05, 1.25) * 6.0 + flux * 1.4).clamp(0.0, 6.0)
                     } else {
                         0.0
                     };
                 }
-                step_gravity_peaks(&bar_heights, &mut peaks, &mut peak_vel, &mut peak_hold, now, dt, 170, 12.5);
+                step_gravity_peaks(&bar_heights, &mut peaks, &mut peak_vel, &mut peak_hold, now, dt, 135, 15.5);
 
                 let kbuf = render_music_spectrum_frame(s, &bar_heights, &peaks, &sc, standby);
-                let zones = sync_peripherals_with_highlight(&fleet, kbuf, &sc.pal, sc.highlight, s, now);
+                let mut zones = sync_peripherals_with_highlight(&fleet, kbuf, &sc.pal, sc.highlight, s, now);
+                underlying.composite_onto_zones(&mut zones, standby, s);
+                mods.apply_to_zones(&mut zones, standby);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                let tail = peaks.iter().any(|&p| p > 0.05) || mods.is_active() || underlying.has_active_tail();
+                wait = next_music_wait(s.active, &mut last_active, now, tail);
             }
         }
     }
@@ -958,27 +1547,36 @@ async fn run_music_spectrum(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
 /// 10x sub-pixel oversampled 20-band spectral audio waterfall cascading cleanly down all 6 rows.
 async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(11);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_waterfall");
+    let mut underlying = UnderlyingDynamicLayer::new("music_waterfall");
     let mut energy = [[0.0f64; WATERFALL_ROWS]; 21];
     let mut crest = [[0.0f64; WATERFALL_ROWS]; 21];
     let mut prev_b = [0.0f64; 21];
     let mut splash = [0.0f64; 21];
     let mut scroll_acc = 0.0f64;
     let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
 
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let sc = get_live_spectrum_colors(&def_pal, s, now);
-                t += MUSIC_INTERVAL_MS as f64 / 1000.0;
+                t += dt * mods.speed_mult();
 
+                let step_scale = (dt / (MUSIC_INTERVAL_MS as f64 / 1000.0)) * mods.speed_mult().abs().clamp(0.35, 2.4);
                 let step_rate = if s.active {
-                    (0.095 + s.level * 0.085 + s.beat * 0.070) * WATERFALL_SUB as f64
+                    (0.105 + s.level * 0.095 + s.beat * 0.085) * WATERFALL_SUB as f64 * step_scale
                 } else {
-                    0.045 * WATERFALL_SUB as f64
+                    0.045 * WATERFALL_SUB as f64 * step_scale
                 };
                 scroll_acc += step_rate;
 
@@ -990,23 +1588,24 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                     prev_b[col] = bv;
                     if s.active {
                         let drum_boost = if col < 6 {
-                            s.kick * 0.35
+                            s.kick * 0.42
                         } else if col < 14 {
-                            s.snare * 0.30
+                            s.snare * 0.38
                         } else {
-                            s.hihat * 0.38
+                            s.hihat * 0.45
                         };
-                        col_raw[col] = clamp01(bv * 0.92 + flux * 0.55 + drum_boost * 0.40);
-                        col_crest[col] = clamp01(flux * 2.4 + drum_boost * 0.72);
+                        col_raw[col] = clamp01(contrast_curve(bv, 0.07, 1.35) + flux * 0.80 + drum_boost * 0.42);
+                        col_crest[col] = clamp01(flux * 3.0 + drum_boost * 0.90);
                     } else {
-                        let idle = (0.5 + 0.5 * (t * 1.4 - col as f64 * 0.35).sin()).powf(3.0);
-                        col_raw[col] = idle * 0.16;
+                        let idle = (0.5 + 0.5 * (t * 1.4 - col as f64 * 0.35).sin()).powf(5.0);
+                        col_raw[col] = if idle > 0.40 { idle * 0.28 } else { 0.0 };
                         col_crest[col] = 0.0;
                     }
                 }
 
+                let splash_decay = 0.80f64.powf(step_scale);
                 for sp in splash.iter_mut() {
-                    *sp *= 0.84;
+                    *sp *= splash_decay;
                 }
 
                 while scroll_acc >= 1.0 {
@@ -1014,8 +1613,8 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                     let impact_y = 5 * WATERFALL_SUB;
                     for col in 0..21usize {
                         let crossing = crest[col][impact_y] * 0.65 + energy[col][impact_y] * 0.35;
-                        if crossing > 0.38 {
-                            let bump = clamp01((crossing - 0.30) * 1.15);
+                        if crossing > 0.36 {
+                            let bump = clamp01((crossing - 0.28) * 1.25);
                             splash[col] = splash[col].max(bump);
                             if col > 0 {
                                 splash[col - 1] = splash[col - 1].max(bump * 0.42);
@@ -1025,12 +1624,12 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                             }
                         }
                         for y in (1..WATERFALL_ROWS).rev() {
-                            energy[col][y] = energy[col][y - 1] * 0.992;
-                            crest[col][y] = crest[col][y - 1] * 0.985;
+                            energy[col][y] = energy[col][y - 1] * 0.990;
+                            crest[col][y] = crest[col][y - 1] * 0.980;
                         }
                         let left = col_raw[col.saturating_sub(1)];
                         let right = col_raw[(col + 1).min(20)];
-                        energy[col][0] = clamp01(col_raw[col] * 0.82 + (left + right) * 0.09);
+                        energy[col][0] = clamp01(col_raw[col] * 0.86 + (left + right) * 0.07);
                         crest[col][0] = col_crest[col];
                     }
                 }
@@ -1039,15 +1638,16 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                 for col in 0..21usize {
                     let ci = col.min(19);
                     let base_c = sc.col_base[ci];
-                    let foam_c = sc.col_top[ci].blend(sc.highlight, 0.50);
+                    let foam_c = sc.col_top[ci].blend(sc.highlight, 0.55);
 
                     for row in 0..6usize {
-                        let center = row * WATERFALL_SUB + 4;
+                        let draw_row = if mods.speed_mult() < 0.0 { 5 - row } else { row };
+                        let center = draw_row * WATERFALL_SUB + 4;
                         let (mut e_sum, mut c_sum, mut w_sum) = (0.0, 0.0, 0.0);
                         let lo = center.saturating_sub(5);
                         let hi = (center + 5).min(WATERFALL_ROWS - 1);
                         for y in lo..=hi {
-                            let d = (y as f64 - center as f64) / 3.2;
+                            let d = (y as f64 - center as f64) / 3.0;
                             let w = (-d * d).exp();
                             e_sum += energy[col][y] * w;
                             c_sum += crest[col][y] * w;
@@ -1056,29 +1656,33 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                         let val = (e_sum / w_sum).clamp(0.0, 1.0);
                         let cr = (c_sum / w_sum).clamp(0.0, 1.0);
 
-                        let mut px = if val < 0.055 {
+                        let mut px = if val < 0.13 {
                             Color::BLACK
                         } else {
-                            let norm = ((val - 0.055) / 0.945).clamp(0.0, 1.0).powf(0.85);
+                            let norm = ((val - 0.13) / 0.87).clamp(0.0, 1.0).powf(1.38);
                             let mut c = base_c.scale(norm);
-                            if val > 0.62 {
-                                c = c.blend(foam_c, ((val - 0.62) / 0.38) * 0.55);
+                            if val > 0.56 {
+                                c = c.blend(foam_c, ((val - 0.56) / 0.44) * 0.68);
                             }
-                            if cr > 0.25 {
-                                c = c.blend(Color::WHITE, ((cr - 0.25) / 0.75) * 0.78);
+                            if cr > 0.20 {
+                                c = c.blend(Color::WHITE, clamp01(((cr - 0.20) / 0.80) * 0.92));
                             }
                             c
                         };
 
-                        if row == 5 && splash[col] > 0.05 {
-                            let mist = foam_c.blend(Color::WHITE, 0.45);
-                            px = px.blend(mist, clamp01(splash[col] * 0.75));
+                        if draw_row == 5 && splash[col] > 0.08 {
+                            let mist = foam_c.blend(Color::WHITE, 0.55);
+                            px = px.blend(mist, clamp01(splash[col] * 0.86));
                         }
-                        kbuf[row * 21 + col] = px;
+                        kbuf[row * 21 + col] = black_gate(px, 12);
                     }
                 }
-                let zones = sync_peripherals_with_highlight(&fleet, kbuf, &sc.pal, sc.highlight, s, now);
+                let mut zones = sync_peripherals_with_highlight(&fleet, kbuf, &sc.pal, sc.highlight, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                let tail = splash.iter().any(|&v| v > 0.06) || mods.is_active() || underlying.has_active_tail();
+                wait = next_music_wait(s.active, &mut last_active, now, tail);
             }
         }
     }
@@ -1086,57 +1690,74 @@ async fn run_music_waterfall(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
 
 async fn run_music_bass_pulse(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(1);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_bass_pulse");
+    let mut underlying = UnderlyingDynamicLayer::new("music_bass_pulse");
     let mut rings: Vec<(Instant, f64, usize)> = Vec::new();
     let mut last_kick = Instant::now() - Duration::from_secs(1);
     let mut prev_kick = 0.0f64;
     let mut ring_idx = 0usize;
     let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                t += 0.03 + s.level * 0.08;
-                if (s.kick - prev_kick > 0.14 || s.beat > 0.58) && now.duration_since(last_kick) > Duration::from_millis(135) {
+                t += (1.8 + s.level * 5.0) * dt * mods.speed_mult();
+                if (s.kick - prev_kick > 0.12 || s.beat > 0.54) && now.duration_since(last_kick) > Duration::from_millis(120) {
                     rings.push((now, clamp01(s.kick.max(s.beat)), ring_idx % 3));
                     ring_idx += 1;
                     last_kick = now;
                 }
                 prev_kick = s.kick;
-                rings.retain(|r| now.duration_since(r.0) < Duration::from_millis(750));
+                rings.retain(|r| now.duration_since(r.0) < Duration::from_millis(680));
                 let mut kbuf = vec![Color::BLACK; 126];
                 for row in 0..6usize {
                     for col in 0..21usize {
                         let dist = ((col as f64 - 9.5) * 0.78).hypot((row as f64 - 2.5) * 1.35);
                         let idx = row * 21 + col;
-                        if !s.active {
-                            kbuf[idx] = pal[3].scale(0.18).blend(pal[0], (-dist * 0.28).exp() * (0.10 + 0.08 * (t * 2.0).sin()));
+                        if !s.active && rings.is_empty() {
+                            let pulse = (-(dist * 0.55).powi(2)).exp() * (0.5 + 0.5 * (t * 2.0).sin()).powf(3.0);
+                            kbuf[idx] = if pulse > 0.25 { black_gate(pal[0].scale(pulse * 0.45), 14) } else { Color::BLACK };
                             continue;
                         }
-                        let core_r = 1.4 + s.bass * 7.0 + s.kick * 2.8;
-                        let core_w = (-(dist / core_r).powf(1.9)).exp();
-                        let mut c = pal[3].scale(0.10).blend(pal[1].blend(pal[0], core_w), core_w * (0.45 + s.level * 0.75));
+                        let core_r = 1.2 + s.bass.powf(1.35) * 6.8 + s.kick * 3.4;
+                        let core_w = (-(dist / core_r).powf(2.4)).exp();
+                        let core_amp = contrast_curve(core_w * (0.35 + s.bass * 0.75 + s.kick * 0.55), 0.12, 1.35);
+                        let mut c = Color::BLACK.blend(pal[1].blend(pal[0], core_w), core_amp);
+                        if s.snare > 0.32 && dist < 3.4 {
+                            let sw = (1.0 - dist / 3.4).powf(1.6) * s.snare;
+                            c = c.blend(Color::WHITE, clamp01(sw * 0.90));
+                        }
                         for &(born, power, ci) in &rings {
                             let age = now.duration_since(born).as_secs_f64();
-                            let bd = (dist - age * 21.0).abs();
-                            if bd < 2.2 {
-                                let crest = (1.0 - bd / 2.2) * power * (1.0 - age / 0.75).max(0.0);
+                            let bd = (dist - age * 23.0).abs();
+                            if bd < 1.65 {
+                                let crest = (1.0 - bd / 1.65).powf(1.3) * power * (1.0 - age / 0.68).max(0.0);
                                 let mut rc = pal[ci % pal.len()];
-                                if bd < 0.7 { rc = rc.blend(Color::WHITE, 0.58); }
-                                c = c.blend(rc, clamp01(crest * 1.15));
+                                if bd < 0.55 { rc = rc.blend(Color::WHITE, 0.78); }
+                                c = c.blend(rc, clamp01(crest * 1.25));
                             }
                         }
-                        if s.hihat > 0.45 && (col == 0 || col == 19 || col == 20 || row == 0) {
-                            c = c.blend(pal[2], s.hihat * 0.60);
+                        if s.hihat > 0.38 && (col == 0 || col == 19 || col == 20 || row == 0) {
+                            c = c.blend(pal[2].blend(Color::WHITE, 0.35), clamp01(s.hihat * 0.80));
                         }
-                        kbuf[idx] = c;
+                        kbuf[idx] = black_gate(c, 14);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                wait = next_music_wait(s.active, &mut last_active, now, !rings.is_empty() || mods.is_active() || underlying.has_active_tail());
             }
         }
     }
@@ -1144,20 +1765,27 @@ async fn run_music_bass_pulse(mut cancel: watch::Receiver<bool>, fleet: Arc<Flee
 
 async fn run_music_neon_equalizer(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(2);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_neon_equalizer");
+    let mut underlying = UnderlyingDynamicLayer::new("music_neon_equalizer");
     let mut col_peaks = [0.0f64; 21];
     let mut peak_vel = [0.0f64; 21];
     let mut peak_hold = [Instant::now(); 21];
     let mut t = 0.0f64;
-    let dt = MUSIC_INTERVAL_MS as f64 / 1000.0;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                t += 0.04;
+                t += 2.5 * dt * mods.speed_mult();
                 let mut heights = [0.0f64; 21];
                 for col in 0..21usize {
                     let mirror_col = if col >= 20 { 19 } else { col };
@@ -1165,19 +1793,19 @@ async fn run_music_neon_equalizer(mut cancel: watch::Receiver<bool>, fleet: Arc<
                     let bv = s.bands20[pair_idx.min(19)];
                     let center_dist = (mirror_col as f64 - 9.5).abs();
                     heights[col] = if s.active {
-                        (bv.powf(0.84) * 5.85 + s.snare * 0.72 * (1.0 - center_dist / 4.5).max(0.0)).clamp(0.0, 6.0)
+                        (contrast_curve(bv, 0.06, 1.32) * 6.0 + s.snare.powf(1.1) * 1.15 * (1.0 - center_dist / 4.2).max(0.0)).clamp(0.0, 6.0)
                     } else {
                         0.0
                     };
                 }
-                step_gravity_peaks(&heights, &mut col_peaks, &mut peak_vel, &mut peak_hold, now, dt, 140, 13.5);
+                step_gravity_peaks(&heights, &mut col_peaks, &mut peak_vel, &mut peak_hold, now, dt, 120, 16.0);
 
                 let mut kbuf = vec![Color::BLACK; 126];
                 for col in 0..21usize {
                     let mirror_col = if col >= 20 { 19 } else { col };
-                    let mut bar_base = pal[0].blend(pal[1], (mirror_col as f64 * 0.075 + t * 0.25) % 1.0);
+                    let mut bar_base = pal[0].blend(pal[1], (mirror_col as f64 * 0.075 + t * 0.25).rem_euclid(1.0));
                     if (mirror_col as f64 - 9.5).abs() <= 2.6 {
-                        bar_base = bar_base.blend(pal[2], 0.55);
+                        bar_base = bar_base.blend(pal[2], 0.62);
                     }
                     let bar_h = heights[col];
                     for row in 0..6usize {
@@ -1185,31 +1813,34 @@ async fn run_music_neon_equalizer(mut cancel: watch::Receiver<bool>, fleet: Arc<
                         let idx = row * 21 + col;
                         if !s.active {
                             if row == 5 {
-                                kbuf[idx] = pal[3].scale(0.18 + 0.14 * (t + col as f64 * 0.3).sin());
+                                let sweep = (0.5 + 0.5 * (t + col as f64 * 0.35).sin()).powf(5.0);
+                                if sweep > 0.35 {
+                                    kbuf[idx] = black_gate(pal[0].scale(sweep * 0.42), 12);
+                                }
                             }
                             continue;
                         }
-                        let mut c = if row == 5 {
-                            pal[3].scale(0.08 + s.level * 0.10)
-                        } else {
-                            Color::BLACK
-                        };
+                        let mut c = Color::BLACK;
                         if bar_h > from_bot {
-                            let fill = clamp01((bar_h - from_bot) / 0.76);
-                            let mut cbar = bar_base.blend(pal[2], (from_bot / 5.0).powf(1.15) * 0.72);
-                            if s.beat > 0.45 {
-                                cbar = cbar.blend(Color::WHITE, s.beat * 0.28);
+                            let fill = clamp01(bar_h - from_bot).powf(1.50);
+                            let mut cbar = bar_base.scale(0.75).blend(pal[2], (from_bot / 5.0).powf(1.15) * 0.80);
+                            if bar_h - from_bot < 0.85 {
+                                cbar = cbar.blend(Color::WHITE, clamp01((0.35 + s.beat * 0.48) * fill));
                             }
                             c = c.blend(cbar, fill);
                         }
-                        if col_peaks[col] > 0.35 && (col_peaks[col] - (from_bot + 0.5)).abs() < 0.52 {
-                            c = c.blend(Color::WHITE, 0.90);
+                        if col_peaks[col] > 0.35 && (col_peaks[col].min(5.55) - (from_bot + 0.5)).abs() < 0.44 {
+                            c = c.blend(Color::WHITE, 0.96);
                         }
-                        kbuf[idx] = c;
+                        kbuf[idx] = black_gate(c, 12);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                let tail = col_peaks.iter().any(|&p| p > 0.05) || mods.is_active() || underlying.has_active_tail();
+                wait = next_music_wait(s.active, &mut last_active, now, tail);
             }
         }
     }
@@ -1217,26 +1848,42 @@ async fn run_music_neon_equalizer(mut cancel: watch::Receiver<bool>, fleet: Arc<
 
 async fn run_music_vu_meter(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(3);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_vu_meter");
+    let mut underlying = UnderlyingDynamicLayer::new("music_vu_meter");
     let (mut ph_l, mut ph_r) = (0.0f64, 0.0f64);
     let (mut vel_l, mut vel_r) = (0.0f64, 0.0f64);
     let (mut at_l, mut at_r) = (Instant::now(), Instant::now());
-    let dt = MUSIC_INTERVAL_MS as f64 / 1000.0;
+    let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
+                t += dt * mods.speed_mult();
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                let col_low = clamp01(s.level * 0.75 + s.bass * 0.45 + s.kick * 0.28) * 20.0;
-                let col_high = clamp01(s.level * 0.75 + (s.mid + s.high) * 0.32 + s.snare * 0.26) * 20.0;
-                let mut cur = [col_low, col_high];
+                let col_low = if s.active {
+                    contrast_curve(s.level * 0.72 + s.bass * 0.48 + s.kick * 0.35, 0.06, 1.25) * 20.0
+                } else {
+                    0.0
+                };
+                let col_high = if s.active {
+                    contrast_curve(s.level * 0.72 + (s.mid + s.high) * 0.35 + s.snare * 0.32, 0.06, 1.25) * 20.0
+                } else {
+                    0.0
+                };
+                let cur = [col_low, col_high];
                 let mut pks = [ph_l, ph_r];
                 let mut vels = [vel_l, vel_r];
                 let mut holds = [at_l, at_r];
-                step_gravity_peaks(&cur, &mut pks, &mut vels, &mut holds, now, dt, 240, 26.0);
-                let _ = &mut cur;
+                step_gravity_peaks(&cur, &mut pks, &mut vels, &mut holds, now, dt, 180, 32.0);
                 ph_l = pks[0]; ph_r = pks[1];
                 vel_l = vels[0]; vel_r = vels[1];
                 at_l = holds[0]; at_r = holds[1];
@@ -1248,23 +1895,31 @@ async fn run_music_vu_meter(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
                         let mapped_col = col.min(19);
                         let seg = if mapped_col < 12 { pal[0] } else if mapped_col < 16 { pal[1] } else { pal[2] };
                         let idx = row * 21 + col;
-                        if !s.active {
-                            kbuf[idx] = seg.scale(0.06);
+                        if !s.active && hold <= 0.8 {
                             continue;
                         }
                         let cf = mapped_col as f64;
-                        let mut c = pal[3].scale(0.12);
+                        let mut c = Color::BLACK;
                         if bar_c > cf {
-                            c = c.blend(seg, clamp01((bar_c - cf) / 0.80));
+                            let fill = clamp01(bar_c - cf).powf(1.45);
+                            let mut sc = seg;
+                            if mapped_col >= 16 {
+                                sc = sc.blend(Color::WHITE, clamp01(0.28 + s.beat * 0.42));
+                            }
+                            c = c.blend(sc, fill);
                         }
-                        if hold > 0.8 && (hold - (cf + 0.5)).abs() < 0.7 {
-                            c = c.blend(Color::WHITE, 0.92);
+                        if hold > 0.8 && (hold - (cf + 0.5)).abs() < 0.62 {
+                            c = c.blend(Color::WHITE, 0.96);
                         }
-                        kbuf[idx] = c;
+                        kbuf[idx] = black_gate(c, 12);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                let tail = ph_l > 0.2 || ph_r > 0.2 || mods.is_active() || underlying.has_active_tail();
+                wait = next_music_wait(s.active, &mut last_active, now, tail);
             }
         }
     }
@@ -1272,22 +1927,32 @@ async fn run_music_vu_meter(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
 
 async fn run_music_concert_rhythm(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(4);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_concert_rhythm");
+    let mut underlying = UnderlyingDynamicLayer::new("music_concert_rhythm");
     let mut rng = StdRng::from_entropy();
     let mut sparkles = [0.0f64; 126];
     let mut sweep = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                sweep += 0.045 + s.level * 0.14 + s.beat * 0.09;
-                for v in sparkles.iter_mut() { *v *= 0.78; }
-                if s.hihat > 0.35 {
-                    for _ in 0..(2 + (s.hihat * 7.0) as usize) {
-                        sparkles[rng.gen_range(0..42)] = 0.65 + 0.35 * s.hihat;
+                let step_scale = dt / (MUSIC_INTERVAL_MS as f64 / 1000.0);
+                sweep += (2.8 + s.level * 9.0 + s.beat * 5.8) * dt * mods.speed_mult();
+                let sp_decay = 0.72f64.powf(step_scale);
+                for v in sparkles.iter_mut() { *v *= sp_decay; }
+                if s.hihat > 0.30 {
+                    for _ in 0..(2 + (s.hihat * 8.0) as usize) {
+                        sparkles[rng.gen_range(0..42)] = clamp01(0.75 + 0.35 * s.hihat);
                     }
                 }
                 let beam1_x = 9.5 + 8.8 * sweep.sin();
@@ -1297,33 +1962,39 @@ async fn run_music_concert_rhythm(mut cancel: watch::Receiver<bool>, fleet: Arc<
                     let rf = row as f64;
                     for col in 0..21usize {
                         let cf = col as f64;
-                        let band = sample_col_band(&s, col);
                         let idx = row * 21 + col;
                         if !s.active {
-                            kbuf[idx] = pal[3].scale(0.14).blend(pal[0], (-((cf - beam1_x).powi(2)) * 0.12).exp() * 0.20);
+                            let cw = 1.05 + rf * 0.42;
+                            let b1 = (-((cf - beam1_x).powi(2)) / (cw * cw)).exp().powf(2.0);
+                            kbuf[idx] = if b1 > 0.25 { black_gate(pal[0].scale(b1 * 0.38), 14) } else { Color::BLACK };
                             continue;
                         }
-                        let cw = 1.4 + rf * 0.6;
-                        let b1 = (-((cf - beam1_x).powi(2)) / (cw * cw)).exp();
-                        let b2 = (-((cf - beam2_x).powi(2)) / (cw * cw)).exp();
-                        let mut c = pal[3].scale(0.08 + band * 0.18)
-                            .blend(pal[0], clamp01(b1 * (0.45 + s.mid * 0.65)))
-                            .blend(pal[1], clamp01(b2 * (0.45 + s.bass * 0.65)));
-                        if row >= 4 && s.kick > 0.25 {
-                            c = c.blend(pal[1], s.kick * 0.85 * ((row - 3) as f64 * 0.5));
+                        let cw = 1.05 + rf * 0.42;
+                        let b1 = (-((cf - beam1_x).powi(2)) / (cw * cw)).exp().powf(1.4);
+                        let b2 = (-((cf - beam2_x).powi(2)) / (cw * cw)).exp().powf(1.4);
+                        let mut c = Color::BLACK
+                            .blend(pal[0], clamp01(b1 * (0.45 + s.mid * 0.75)))
+                            .blend(pal[1], clamp01(b2 * (0.45 + s.bass * 0.75)));
+                        if row >= 4 && s.kick > 0.22 {
+                            c = c.blend(pal[1].blend(Color::WHITE, 0.25), clamp01(s.kick * 0.98 * ((row - 3) as f64 * 0.52)));
                         }
                         let cdist = (cf - 9.5).hypot((rf - 2.5) * 2.0);
-                        if s.snare > 0.30 && cdist < 6.2 {
-                            c = c.blend(pal[2], s.snare * (1.0 - cdist / 6.2) * 0.95);
+                        if s.snare > 0.26 && cdist < 6.0 {
+                            let blind = (1.0 - cdist / 6.0).powf(1.4) * s.snare;
+                            c = c.blend(pal[2].blend(Color::WHITE, 0.55), clamp01(blind * 1.10));
                         }
-                        if sparkles[idx] > 0.03 {
-                            c = c.blend(pal[2], clamp01(sparkles[idx]));
+                        if sparkles[idx] > 0.08 {
+                            c = c.blend(pal[2].blend(Color::WHITE, 0.65), clamp01(sparkles[idx]));
                         }
-                        kbuf[idx] = c;
+                        kbuf[idx] = black_gate(c, 14);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, sweep, s);
+                mods.apply_to_zones(&mut zones, sweep);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                let tail = sparkles.iter().any(|&v| v > 0.08) || mods.is_active() || underlying.has_active_tail();
+                wait = next_music_wait(s.active, &mut last_active, now, tail);
             }
         }
     }
@@ -1331,52 +2002,73 @@ async fn run_music_concert_rhythm(mut cancel: watch::Receiver<bool>, fleet: Arc<
 
 async fn run_music_synthwave(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(5);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_synthwave_audio");
+    let mut underlying = UnderlyingDynamicLayer::new("music_synthwave_audio");
     let mut scroll_z = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                scroll_z += 0.04 + s.level * 0.18 + s.kick * 0.12;
+                scroll_z += (2.2 + s.level * 11.2 + s.kick * 7.8) * dt * mods.speed_mult();
                 let mut kbuf = vec![Color::BLACK; 126];
                 for row in 0..6usize {
                     for col in 0..21usize {
                         let cf = col as f64;
-                        let band = sample_col_band(&s, col);
-                        kbuf[row * 21 + col] = if row <= 2 {
+                        let band = contrast_curve(sample_col_band(&s, col), 0.08, 1.30);
+                        let px = if row <= 2 {
                             let sun_d = (cf - 9.5).hypot(row as f64 - 1.4);
-                            let sun_r = 2.4 + s.kick * 2.6 + s.level * 1.2;
+                            let sun_r = 1.8 + s.kick.powf(1.2) * 3.0 + s.bass * 1.4;
                             if sun_d < sun_r {
-                                let scan = if row == 2 && (scroll_z * 2.0) % 2.0 > 1.2 { 0.65 } else { 1.0 };
-                                pal[2].blend(pal[0], clamp01(row as f64 / 2.5)).scale(scan * (0.55 + s.level * 0.45 + s.beat * 0.25))
+                                if row == 2 && (scroll_z * 2.0).rem_euclid(2.0) > 1.05 {
+                                    Color::BLACK
+                                } else {
+                                    let edge = clamp01(1.0 - sun_d / sun_r).powf(0.6);
+                                    let sc = pal[2].blend(pal[0], clamp01(row as f64 / 2.2));
+                                    sc.blend(Color::WHITE, clamp01(s.kick * 0.45 * edge)).scale(clamp01(0.50 + s.level * 0.50 + s.beat * 0.30))
+                                }
                             } else {
-                                let mut sky = pal[3].scale(0.12 + band * 0.72);
-                                if s.hihat > 0.45 && col % 4 == 0 && row == 0 {
-                                    sky = sky.blend(pal[1], s.hihat * 0.75);
+                                let mut sky = Color::BLACK;
+                                if s.active && band > 0.10 {
+                                    sky = pal[3].blend(pal[0], 0.35).scale(band);
+                                }
+                                if s.hihat > 0.36 && col % 3 == 0 && row == 0 {
+                                    sky = sky.blend(pal[1].blend(Color::WHITE, 0.45), clamp01(s.hihat * 0.88));
                                 }
                                 sky
                             }
                         } else {
                             let pz = (row - 2) as f64 * 1.4;
-                            let gp = 0.5 + 0.5 * (pz * 2.8 - scroll_z * 2.2).sin();
-                            let vl = (((cf - 9.5).abs() * 0.75 / (pz * 0.5 + 0.4)) % 1.0 - 0.5).abs();
-                            let lm = clamp01(1.0 - vl * 3.0);
-                            let mut c = pal[3].scale(0.10);
+                            let gp = (0.5 + 0.5 * (pz * 2.8 - scroll_z * 2.2).sin()).powf(2.5);
+                            let vl = (((cf - 9.5).abs() * 0.75 / (pz * 0.5 + 0.4)).rem_euclid(1.0) - 0.5).abs();
+                            let lm = clamp01(1.0 - vl * 3.4).powf(2.2);
+                            let mut c = Color::BLACK;
                             if s.active {
-                                c = c.blend(pal[1], clamp01((gp * 0.55 + lm * 0.45) * (0.35 + band * 0.78 + s.kick * 0.45)));
-                                if s.snare > 0.35 && row == 5 {
-                                    c = c.blend(pal[0], s.snare * 0.75);
+                                let grid_e = contrast_curve((gp * 0.58 + lm * 0.55) * (0.25 + band * 0.88 + s.kick * 0.55), 0.14, 1.30);
+                                c = c.blend(pal[1], grid_e);
+                                if s.snare > 0.30 && row == 5 {
+                                    c = c.blend(pal[0].blend(Color::WHITE, 0.45), clamp01(s.snare * 0.90));
                                 }
                             }
                             c
                         };
+                        kbuf[row * 21 + col] = black_gate(px, 14);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, scroll_z, s);
+                mods.apply_to_zones(&mut zones, scroll_z);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                wait = next_music_wait(s.active, &mut last_active, now, mods.is_active() || underlying.has_active_tail());
             }
         }
     }
@@ -1384,45 +2076,59 @@ async fn run_music_synthwave(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
 
 async fn run_music_subwoofer(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(6);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_subwoofer_heat");
+    let mut underlying = UnderlyingDynamicLayer::new("music_subwoofer_heat");
     let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                t += 0.05 + s.level * 0.14 + s.kick * 0.10;
+                t += (3.0 + s.level * 9.0 + s.kick * 6.5) * dt * mods.speed_mult();
                 let mut kbuf = vec![Color::BLACK; 126];
                 for col in 0..21usize {
                     let cf = col as f64;
                     let cb = sample_col_band(&s, col / 2);
-                    let flame_h = clamp01(s.kick * 0.55 + s.bass * 0.45 + cb * 0.35) * 5.8 + 0.6 * (cf * 0.6 - t * 2.4).sin() * s.level;
+                    let flame_h = contrast_curve(s.kick * 0.60 + s.bass * 0.45 + cb * 0.35, 0.08, 1.35) * 6.4
+                        + 0.75 * (cf * 0.6 - t * 2.4).sin() * s.level;
                     for row in 0..6usize {
                         let fb = (5 - row) as f64;
                         let idx = row * 21 + col;
                         if !s.active {
-                            kbuf[idx] = pal[3].scale(0.18).blend(pal[0], 0.05 + 0.07 * (1.0 - fb * 0.25).max(0.0) * (0.5 + 0.5 * (t * 0.7 + cf * 0.2).sin()));
+                            let ember = (1.0 - fb * 0.38).max(0.0) * (0.5 + 0.5 * (t * 0.7 + cf * 0.25).sin()).powf(3.0);
+                            kbuf[idx] = if ember > 0.28 { black_gate(pal[0].scale(ember * 0.42), 14) } else { Color::BLACK };
                             continue;
                         }
-                        let heat = clamp01((flame_h - fb + 0.8) / 3.2);
-                        let mut c = pal[3].scale(0.08);
-                        if heat > 0.78 {
-                            c = pal[2].blend(Color::new(255, 255, 230), (heat - 0.78) / 0.22 * clamp01(0.4 + s.beat * 0.6));
-                        } else if heat > 0.35 {
-                            c = pal[1].blend(pal[2], (heat - 0.35) / 0.43);
-                        } else if heat > 0.05 {
-                            c = pal[0].blend(pal[1], heat / 0.35);
+                        let raw_heat = clamp01((flame_h - fb + 0.55) / 2.8);
+                        let heat = raw_heat.powf(1.35);
+                        let mut c = Color::BLACK;
+                        if heat > 0.72 {
+                            c = pal[2].blend(Color::new(255, 255, 240), ((heat - 0.72) / 0.28) * clamp01(0.55 + s.beat * 0.45));
+                        } else if heat > 0.34 {
+                            c = pal[1].blend(pal[2], (heat - 0.34) / 0.38);
+                        } else if heat > 0.08 {
+                            c = pal[0].blend(pal[1], (heat - 0.08) / 0.26).scale(((heat - 0.08) / 0.26).max(0.25));
                         }
-                        if s.snare > 0.45 && row == 0 {
-                            c = c.blend(pal[2], s.snare * 0.72);
+                        if s.snare > 0.38 && row == 0 {
+                            c = c.blend(pal[2].blend(Color::WHITE, 0.55), clamp01(s.snare * 0.88));
                         }
-                        kbuf[idx] = c;
+                        kbuf[idx] = black_gate(c, 14);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                wait = next_music_wait(s.active, &mut last_active, now, mods.is_active() || underlying.has_active_tail());
             }
         }
     }
@@ -1438,25 +2144,36 @@ struct RainDrop {
 
 async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(7);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_frequency_rain");
+    let mut underlying = UnderlyingDynamicLayer::new("music_frequency_rain");
     let mut drops: [Vec<RainDrop>; 21] = std::array::from_fn(|_| Vec::with_capacity(4));
     let mut splash = [0.0f64; 21];
     let mut cooldown = [0.0f64; 21];
     let mut prev_b = [0.0f64; 21];
     let mut idle_cd = 0.0f64;
     let mut rng = StdRng::from_entropy();
-    let dt = MUSIC_INTERVAL_MS as f64 / 1000.0;
+    let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
 
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
+                t += dt * mods.speed_mult();
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
 
+                let step_scale = dt / (MUSIC_INTERVAL_MS as f64 / 1000.0);
+                let sp_decay = 0.76f64.powf(step_scale);
                 for sp in splash.iter_mut() {
-                    *sp *= 0.80;
+                    *sp *= sp_decay;
                 }
                 idle_cd = (idle_cd - dt).max(0.0);
 
@@ -1465,14 +2182,15 @@ async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                     if drops[rc].len() < 2 {
                         drops[rc].push(RainDrop {
                             y: -0.4,
-                            vy: 3.0 + rng.r#gen::<f64>() * 1.6,
-                            energy: 0.45,
-                            flash: 0.15,
+                            vy: 3.2 + rng.r#gen::<f64>() * 1.8,
+                            energy: 0.48,
+                            flash: 0.25,
                         });
                     }
-                    idle_cd = 0.14;
+                    idle_cd = 0.22;
                 }
 
+                let mut any_drops = false;
                 for col in 0..21usize {
                     let bv = sample_col_band(&s, col);
                     let flux = (bv - prev_b[col]).max(0.0);
@@ -1480,35 +2198,36 @@ async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                     cooldown[col] = (cooldown[col] - dt).max(0.0);
 
                     let role_hit = if col < 6 {
-                        s.kick * 0.85
+                        s.kick * 0.90
                     } else if col < 14 {
-                        s.snare * 0.85
+                        s.snare * 0.90
                     } else {
-                        s.hihat * 0.90
+                        s.hihat * 0.95
                     };
                     let fire_cond = s.active
                         && cooldown[col] <= 0.0
                         && drops[col].len() < 4
-                        && (flux > 0.055
-                            || (bv > 0.58 && rng.r#gen::<f64>() < bv * 0.35)
-                            || (role_hit > 0.55 && rng.r#gen::<f64>() < 0.55));
+                        && (flux > 0.04
+                            || (bv > 0.50 && rng.r#gen::<f64>() < bv * 0.38)
+                            || (role_hit > 0.42 && rng.r#gen::<f64>() < 0.62));
                     if fire_cond {
-                        let e = clamp01(0.55 + bv * 0.55 + flux * 1.5 + role_hit * 0.25);
+                        let e = clamp01(0.60 + contrast_curve(bv, 0.05, 1.2) * 0.50 + flux * 1.8 + role_hit * 0.30);
                         drops[col].push(RainDrop {
                             y: -0.35,
-                            vy: 4.8 + e * 4.2 + s.beat * 1.8,
+                            vy: 5.5 + e * 5.8 + s.beat * 2.5,
                             energy: e,
-                            flash: clamp01(flux * 2.2 + s.beat * 0.5),
+                            flash: clamp01(flux * 2.8 + s.beat * 0.6),
                         });
-                        cooldown[col] = 0.11;
+                        cooldown[col] = 0.095;
                     }
 
                     let mut landed = false;
                     let mut peak_e = 0.0f64;
+                    let fl_decay = 0.88f64.powf(step_scale);
                     for d in drops[col].iter_mut() {
                         let prev_y = d.y;
-                        d.y += d.vy * dt;
-                        d.flash *= 0.90;
+                        d.y += d.vy * dt * mods.speed_mult().abs().clamp(0.35, 2.4);
+                        d.flash *= fl_decay;
                         if prev_y < 5.15 && d.y >= 5.15 {
                             landed = true;
                             peak_e = peak_e.max(d.energy);
@@ -1516,15 +2235,19 @@ async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                     }
                     if landed {
                         splash[col] = splash[col].max(peak_e);
-                        if col > 0 { splash[col - 1] = splash[col - 1].max(peak_e * 0.40); }
-                        if col < 20 { splash[col + 1] = splash[col + 1].max(peak_e * 0.40); }
+                        if col > 0 { splash[col - 1] = splash[col - 1].max(peak_e * 0.42); }
+                        if col < 20 { splash[col + 1] = splash[col + 1].max(peak_e * 0.42); }
                     }
-                    drops[col].retain(|d| d.y <= 8.2);
+                    drops[col].retain(|d| d.y <= 7.8);
+                    if !drops[col].is_empty() {
+                        any_drops = true;
+                    }
                 }
 
                 let mut kbuf = vec![Color::BLACK; 126];
                 for row in 0..6usize {
-                    let rf = row as f64;
+                    let draw_row = if mods.speed_mult() < 0.0 { 5 - row } else { row };
+                    let rf = draw_row as f64;
                     for col in 0..21usize {
                         let cf = col.min(19) as f64 / 19.0;
                         let mut cp = pal[2].blend(pal[0], cf);
@@ -1535,21 +2258,21 @@ async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                         let mut head_hot = 0.0f64;
                         for d in &drops[col] {
                             let dy = rf - d.y;
-                            let head = (-((dy * dy) / 0.22)).exp();
-                            let tail = if dy < 0.0 && dy > -2.8 {
-                                (dy * 1.15).exp() * 0.78
+                            let head = (-((dy * dy) / 0.18)).exp();
+                            let tail = if dy < 0.0 && dy > -2.5 {
+                                (dy * 1.55).exp() * 0.70
                             } else {
                                 0.0
                             };
                             let contrib = head.max(tail) * d.energy;
                             val = val.max(contrib);
-                            head_hot = head_hot.max(head * (0.65 + d.flash * 0.35));
+                            head_hot = head_hot.max(head * (0.72 + d.flash * 0.40));
                         }
 
-                        let mut px = if val > 0.03 {
-                            let c = cp.scale(clamp01(val));
-                            if head_hot > 0.45 {
-                                c.blend(pal[3], clamp01((head_hot - 0.45) / 0.55) * 0.90)
+                        let mut px = if val > 0.08 {
+                            let c = cp.scale(clamp01(val).powf(1.20));
+                            if head_hot > 0.32 {
+                                c.blend(Color::WHITE, clamp01(((head_hot - 0.32) / 0.68) * 0.94))
                             } else {
                                 c
                             }
@@ -1557,14 +2280,17 @@ async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
                             Color::BLACK
                         };
 
-                        if row == 5 && splash[col] > 0.04 {
-                            px = px.blend(pal[3], clamp01(splash[col] * 0.72));
+                        if draw_row == 5 && splash[col] > 0.08 {
+                            px = px.blend(pal[3].blend(Color::WHITE, 0.55), clamp01(splash[col] * 0.88));
                         }
-                        kbuf[row * 21 + col] = px;
+                        kbuf[row * 21 + col] = black_gate(px, 12);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                wait = next_music_wait(s.active, &mut last_active, now, (any_drops && s.active) || mods.is_active() || underlying.has_active_tail());
             }
         }
     }
@@ -1572,33 +2298,50 @@ async fn run_music_freq_rain(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet
 
 async fn run_music_ambient_swell(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(8);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_ambient_swell");
+    let mut underlying = UnderlyingDynamicLayer::new("music_ambient_swell");
     let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                t += 0.022 + s.level * 0.065;
+                t += (1.3 + s.level * 4.2) * dt * mods.speed_mult();
                 let mut kbuf = vec![Color::BLACK; 126];
                 for row in 0..6usize {
                     let rf = row as f64 / 5.0;
                     for col in 0..21usize {
                         let cf = col.min(19) as f64 / 19.0;
-                        let band = sample_col_band(&s, col);
-                        let aurora = 0.5 + 0.5 * (cf * 4.2 + t * 1.1 + (rf * 3.0 - t * 0.7).cos() * 1.4).sin();
-                        let c = pal[0].blend(pal[1], aurora).blend(pal[2], clamp01(s.high * 0.75 * (1.0 - rf * 0.5)));
-                        kbuf[row * 21 + col] = if s.active {
-                            pal[3].scale(0.16).blend(c, clamp01(0.20 + band * 0.68 + s.level * 0.30 + s.kick * 0.25 * (1.0 - (cf - 0.5).abs() * 1.4)))
+                        let band = contrast_curve(sample_col_band(&s, col), 0.08, 1.32);
+                        let aurora = (0.5 + 0.5 * (cf * 4.2 + t * 1.1 + (rf * 3.0 - t * 0.7).cos() * 1.4).sin()).powf(1.6);
+                        let mut c = pal[0].blend(pal[1], aurora).blend(pal[2], clamp01(s.high * 0.85 * (1.0 - rf * 0.5)));
+                        let px = if s.active {
+                            let mix = contrast_curve(aurora * (0.35 + band * 0.85) + s.kick * 0.22 * (1.0 - (cf - 0.5).abs() * 1.4), 0.16, 1.45);
+                            if s.hihat > 0.38 && row <= 1 {
+                                c = c.blend(Color::WHITE, clamp01(s.hihat * 0.65 * (1.0 - rf)));
+                            }
+                            Color::BLACK.blend(c, mix)
                         } else {
-                            c.scale(0.14 + 0.08 * aurora)
+                            let idle = contrast_curve(aurora * 0.60, 0.28, 2.0);
+                            c.scale(idle * 0.44)
                         };
+                        kbuf[row * 21 + col] = black_gate(px, 12);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays(&zones);
+                wait = next_music_wait(s.active, &mut last_active, now, mods.is_active() || underlying.has_active_tail());
             }
         }
     }
@@ -1606,28 +2349,39 @@ async fn run_music_ambient_swell(mut cancel: watch::Receiver<bool>, fleet: Arc<F
 
 async fn run_music_strobe_rave(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let def_pal = theme_palette(9);
-    let mut ticker = tokio::time::interval(Duration::from_millis(MUSIC_INTERVAL_MS));
+    let mut mods = ModifierDriver::new("music_strobe_rave");
+    let mut underlying = UnderlyingDynamicLayer::new("music_strobe_rave");
     let mut color_step = 0usize;
     let mut last_kick = Instant::now() - Duration::from_secs(1);
     let mut last_snare = Instant::now() - Duration::from_secs(1);
     let (mut kick_flash, mut snare_flash) = (0.0f64, 0.0f64);
     let mut rng = StdRng::from_entropy();
+    let mut t = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_active = Instant::now() - Duration::from_secs(5);
+    let mut wait = Duration::from_millis(MUSIC_IDLE_INTERVAL_MS);
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(wait) => {
                 let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                underlying.sync_theme(&mut mods);
+                mods.step(dt);
+                t += dt * mods.speed_mult();
                 let s = sample_music_frame();
                 let pal = get_live_music_palette(&def_pal, s, now);
-                kick_flash *= 0.72;
-                snare_flash *= 0.70;
-                if s.kick > 0.42 && now.duration_since(last_kick) > Duration::from_millis(130) {
-                    kick_flash = clamp01(0.55 + s.kick * 0.55);
+                let step_scale = dt / (MUSIC_INTERVAL_MS as f64 / 1000.0);
+                kick_flash *= 0.62f64.powf(step_scale);
+                snare_flash *= 0.58f64.powf(step_scale);
+                if s.kick > 0.36 && now.duration_since(last_kick) > Duration::from_millis(120) {
+                    kick_flash = clamp01(0.68 + s.kick * 0.48);
                     color_step = (color_step + 1) % pal.len();
                     last_kick = now;
                 }
-                if s.snare > 0.42 && now.duration_since(last_snare) > Duration::from_millis(140) {
-                    snare_flash = clamp01(0.60 + s.snare * 0.50);
+                if s.snare > 0.36 && now.duration_since(last_snare) > Duration::from_millis(130) {
+                    snare_flash = clamp01(0.75 + s.snare * 0.45);
                     last_snare = now;
                 }
                 let primary = pal[color_step % pal.len()];
@@ -1636,26 +2390,33 @@ async fn run_music_strobe_rave(mut cancel: watch::Receiver<bool>, fleet: Arc<Fle
                 for row in 0..6usize {
                     for col in 0..21usize {
                         let idx = row * 21 + col;
-                        if !s.active {
-                            kbuf[idx] = primary.scale(0.08);
+                        if !s.active && kick_flash < 0.05 && snare_flash < 0.05 {
                             continue;
                         }
-                        let band = sample_col_band(&s, col);
-                        let mut c = pal[(color_step + 3) % pal.len()].scale(0.04 + band * 0.42);
-                        if kick_flash > 0.05 && (col < 6 || col > 13 || row >= 4) {
-                            c = c.blend(primary, kick_flash * 0.95);
+                        let band = contrast_curve(sample_col_band(&s, col), 0.16, 1.55);
+                        let mut c = if band > 0.0 {
+                            pal[(color_step + 3) % pal.len()].blend(primary, 0.35).scale(band * 0.58)
+                        } else {
+                            Color::BLACK
+                        };
+                        if kick_flash > 0.06 && (col < 6 || col > 13 || row >= 4) {
+                            c = c.blend(primary, clamp01(kick_flash));
                         }
-                        if snare_flash > 0.05 && (5..=14).contains(&col) {
-                            c = c.blend(Color::new(255, 250, 230), snare_flash * 0.88);
+                        if snare_flash > 0.06 && (5..=14).contains(&col) {
+                            c = c.blend(Color::new(255, 252, 240), clamp01(snare_flash));
                         }
-                        if s.hihat > 0.40 && rng.r#gen::<f64>() < s.hihat * 0.32 {
-                            c = c.blend(secondary, 0.90);
+                        if s.hihat > 0.38 && rng.r#gen::<f64>() < s.hihat * 0.28 {
+                            c = c.blend(secondary.blend(Color::WHITE, 0.35), 0.96);
                         }
-                        kbuf[idx] = c;
+                        kbuf[idx] = black_gate(c, 14);
                     }
                 }
-                let zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                let mut zones = sync_peripherals(&fleet, kbuf, &pal, s, now);
+                underlying.composite_onto_zones(&mut zones, t, s);
+                mods.apply_to_zones(&mut zones, t);
                 fleet.set_zone_led_arrays_reactive(&zones);
+                let tail = kick_flash > 0.05 || snare_flash > 0.05 || mods.is_active() || underlying.has_active_tail();
+                wait = next_music_wait(s.active, &mut last_active, now, tail);
             }
         }
     }
@@ -1815,5 +2576,141 @@ mod tests {
         assert_ne!(rx.col_base[0], frame.col_base[0]);
         assert_ne!(rx.col_top[19], frame.col_top[19]);
         assert_ne!(rx.pal[1], frame.pal[1]);
+    }
+
+    #[test]
+    fn music_spectrum_preserves_true_black_troughs_and_bright_peaks() {
+        let sc = SpectrumColorFrame {
+            col_base: [Color::new(0, 220, 255); 20],
+            col_top: [Color::new(180, 255, 255); 20],
+            highlight: Color::new(255, 255, 255),
+            pal: [Color::new(0, 220, 255), Color::new(255, 0, 140), Color::new(255, 230, 0), Color::new(10, 16, 30)],
+        };
+        let mut bands20 = [0.0f64; 20];
+        bands20[2] = 0.98;
+        bands20[15] = 0.92;
+        let s = MusicSample {
+            level: 0.55,
+            beat: 0.65,
+            kick: 0.25,
+            snare: 0.20,
+            hihat: 0.10,
+            bass: 0.65,
+            mid: 0.10,
+            high: 0.50,
+            bands: [0.65, 0.2, 0.0, 0.0, 0.0, 0.0, 0.5, 0.2],
+            bands20,
+            active: true,
+        };
+        let mut heights = [0.0f64; 21];
+        let mut peaks = [0.0f64; 21];
+        heights[2] = 5.9;
+        peaks[2] = 5.9;
+        heights[15] = 5.2;
+        peaks[15] = 5.2;
+        let frame = render_music_spectrum_frame(s, &heights, &peaks, &sc, 0.4);
+        assert_eq!(frame.len(), 126);
+        for quiet_col in [0usize, 8, 9, 10, 19] {
+            for row in 0..6usize {
+                assert_eq!(frame[row * 21 + quiet_col], Color::BLACK, "quiet col {quiet_col} row {row} must be true black");
+            }
+        }
+        let peak_px = frame[0 * 21 + 2];
+        assert!(peak_px.r.max(peak_px.g).max(peak_px.b) > 220, "peak pixel must stay bright: {:?}", peak_px);
+    }
+
+    #[test]
+    fn resolve_theme_palette_colors_covers_all_catalogs() {
+        for id in [
+            "key_gravity_well",
+            "key_fluid_pond",
+            "cyberpunk_city",
+            "game_bg3_tactical",
+            "weather_metrics",
+            "cyberpunk",
+            "music_spectrum",
+        ] {
+            let cols = resolve_theme_palette_colors(id);
+            assert!(cols.is_some(), "missing palette resolution for {id}");
+            assert!(!cols.unwrap().is_empty(), "empty palette for {id}");
+        }
+    }
+
+    #[test]
+    fn sample_dynamic_underlying_spectrum_evolves_over_time() {
+        let s = MusicSample {
+            level: 0.72,
+            beat: 0.45,
+            kick: 0.40,
+            snare: 0.25,
+            hihat: 0.30,
+            bass: 0.65,
+            mid: 0.50,
+            high: 0.45,
+            bands: [0.6; 8],
+            bands20: [0.6; 20],
+            active: true,
+        };
+        for id in ["key_gravity_well", "cyberpunk_city"] {
+            let f0 = sample_dynamic_underlying_spectrum(id, 0.2, s).expect("frame at t=0.2");
+            let f1 = sample_dynamic_underlying_spectrum(id, 1.8, s).expect("frame at t=1.8");
+            assert_ne!(f0.col_base, f1.col_base, "{id} spectrum should evolve over time");
+            assert!(f0.col_base.iter().any(|c| !c.is_black()), "{id} spectrum must contain lit colors");
+        }
+    }
+
+    #[test]
+    fn underlying_reactive_layer_composites_keypress_while_preserving_black_troughs() {
+        let now = Instant::now();
+        let mut snap = build_idle_reactive_snapshot(now);
+        let ts = now - Duration::from_millis(80);
+        snap.last_press[2][8] = Some(ts);
+        snap.last_key_time = Some(ts);
+        snap.press_count = 1;
+        snap.recent_trail.push((2.0, 8.0, ts, 0.08));
+        snap.ripples.push(crate::key_tracker::RippleEvent {
+            row: 2.0,
+            col: 8.0,
+            start: ts,
+            hue: 0.08,
+        });
+
+        let mut kbuf = vec![Color::BLACK; 126];
+        let fluid = FluidPondSim::new();
+        let wildfire = WildfireSim::new();
+        composite_reactive_layer_onto_kbd(
+            "key_gravity_well",
+            &mut kbuf,
+            0.5,
+            &snap,
+            true,
+            &fluid,
+            &wildfire,
+            50.0,
+            46.0,
+        );
+        let ring_peak = (0..6usize)
+            .flat_map(|r| (0..21usize).map(move |c| (r, c)))
+            .filter(|&(r, c)| {
+                let d = (c as f64 - 8.0).hypot((r as f64 - 2.0) * 1.45);
+                (5.2..=8.4).contains(&d)
+            })
+            .map(|(r, c)| {
+                let px = kbuf[r * 21 + c];
+                px.r.max(px.g).max(px.b)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            ring_peak > 40,
+            "accretion ring around pressed key should glow with gravity well delta: max={ring_peak}"
+        );
+        assert_eq!(kbuf[0 * 21 + 19], Color::BLACK, "distant untouched trough must stay pure black");
+
+        let mut mods = ModifierDriver::new("music_spectrum");
+        let base_shift = mods.spec().shift.name;
+        mods.set_theme("key_gravity_well");
+        assert_eq!(mods.theme_id(), "key_gravity_well");
+        assert_ne!(mods.spec().shift.name, base_shift, "modifier spec should switch to key_gravity_well");
     }
 }

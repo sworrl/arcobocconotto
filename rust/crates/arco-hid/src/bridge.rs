@@ -143,6 +143,7 @@ pub struct HardwareKeyboardSink {
     last_refresh_at: Mutex<Instant>,
     redragon_slot: Arc<(Mutex<Option<Vec<Color>>>, Condvar)>,
     redragon_stop: Arc<std::sync::atomic::AtomicBool>,
+    redragon_connected: Arc<std::sync::atomic::AtomicBool>,
     primary_is_redragon: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -162,6 +163,7 @@ impl HardwareKeyboardSink {
         let redragon_slot: Arc<(Mutex<Option<Vec<Color>>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let redragon_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let redragon_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let primary_is_redragon = Arc::new(std::sync::atomic::AtomicBool::new(is_redragon));
 
         {
@@ -174,6 +176,7 @@ impl HardwareKeyboardSink {
         {
             let slot = Arc::clone(&redragon_slot);
             let stop = Arc::clone(&redragon_stop);
+            let connected = Arc::clone(&redragon_connected);
             let primary_rd = Arc::clone(&primary_is_redragon);
             let _ = std::thread::Builder::new()
                 .name("arco-redragon-writer".to_string())
@@ -184,20 +187,23 @@ impl HardwareKeyboardSink {
                         RedragonDevice::discover()
                     };
                     let mut last_probe = Instant::now();
+                    connected.store(rd.is_some(), Ordering::Relaxed);
                     BRIDGE_HEALTH.lock().unwrap().redragon_hid_ready = rd.is_some();
                     while !stop.load(Ordering::Relaxed) {
                         let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if primary_rd.load(Ordering::Relaxed) {
                                 if rd.is_some() {
                                     rd = None;
+                                    connected.store(false, Ordering::Relaxed);
                                     BRIDGE_HEALTH.lock().unwrap().redragon_hid_ready = false;
                                 }
-                                std::thread::sleep(Duration::from_millis(250));
+                                std::thread::sleep(Duration::from_secs(5));
                                 return;
                             }
-                            if rd.is_none() && last_probe.elapsed() >= Duration::from_secs(2) {
+                            if rd.is_none() && last_probe.elapsed() >= Duration::from_secs(30) {
                                 last_probe = Instant::now();
                                 rd = RedragonDevice::discover();
+                                connected.store(rd.is_some(), Ordering::Relaxed);
                                 BRIDGE_HEALTH.lock().unwrap().redragon_hid_ready = rd.is_some();
                             }
                             if let Some(dev) = rd.as_ref() {
@@ -206,11 +212,16 @@ impl HardwareKeyboardSink {
                                     std::thread::sleep(wait);
                                 }
                             }
+                            let wait_timeout = if rd.is_some() {
+                                Duration::from_millis(250)
+                            } else {
+                                Duration::from_secs(5)
+                            };
                             let frame = {
                                 let (lock, cvar) = &*slot;
                                 let mut g = lock.lock().unwrap();
                                 if g.is_none() {
-                                    let (ng, _) = cvar.wait_timeout(g, Duration::from_millis(250)).unwrap();
+                                    let (ng, _) = cvar.wait_timeout(g, wait_timeout).unwrap();
                                     g = ng;
                                 }
                                 g.take()
@@ -220,6 +231,7 @@ impl HardwareKeyboardSink {
                                     let (processed, _, _, _) = build_keyboard_frame(&raw_f);
                                     match dev.send_frame(&processed, false) {
                                         Ok(wrote) => {
+                                            connected.store(true, Ordering::Relaxed);
                                             let mut h = BRIDGE_HEALTH.lock().unwrap();
                                             h.redragon_hid_ready = true;
                                             if wrote {
@@ -228,6 +240,7 @@ impl HardwareKeyboardSink {
                                         }
                                         Err(_) => {
                                             rd = None;
+                                            connected.store(false, Ordering::Relaxed);
                                             BRIDGE_HEALTH.lock().unwrap().redragon_hid_ready = false;
                                         }
                                     }
@@ -258,6 +271,7 @@ impl HardwareKeyboardSink {
             last_refresh_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             redragon_slot,
             redragon_stop,
+            redragon_connected,
             primary_is_redragon,
         }
     }
@@ -466,7 +480,7 @@ impl HardwareKeyboardSink {
         } else if bs.applied_bright == t_bright
             && bs.applied_effect == t_eff
             && (t_eff == 6 || t_eff == 7 || bs.applied_color_id == t_col)
-            && bs.last_heal_sync.elapsed() >= Duration::from_secs(3)
+            && bs.last_heal_sync.elapsed() >= Duration::from_secs(30)
         {
             if lb.set_state(bs.applied_effect, if t_eff == 6 || t_eff == 7 { 0 } else { bs.applied_color_id }, bs.applied_bright, bs.applied_speed).is_err() {
                 *lg = None;
@@ -478,7 +492,7 @@ impl HardwareKeyboardSink {
     }
 
     pub fn publish_redragon_raw(&self, raw: &[Color]) {
-        if raw.is_empty() {
+        if raw.is_empty() || !self.redragon_connected.load(Ordering::Relaxed) {
             return;
         }
         let (lock, cvar) = &*self.redragon_slot;
@@ -541,8 +555,9 @@ impl HardwareKeyboardSink {
         let base = self.last_base.lock().unwrap().clone();
         let is_blackout = base.iter().all(|c| c.is_black());
 
-        if cur_latch != prev_latch || bright_animating || ptt.held || ptt.short_press_active || ptt.launch_active || elapsed >= Duration::from_millis(2500) {
-            let _ = self.push_frame_internal(&base, elapsed >= Duration::from_millis(2500));
+        let need_refresh = elapsed >= Duration::from_secs(45);
+        if cur_latch != prev_latch || bright_animating || ptt.held || ptt.short_press_active || ptt.launch_active || need_refresh {
+            let _ = self.push_frame_internal(&base, need_refresh);
         } else {
             self.sync_exhaust(is_blackout, &base);
         }
@@ -608,14 +623,15 @@ impl BridgeServer {
             let _ = std::thread::Builder::new()
                 .name("arco-bridge-writer".to_string())
                 .spawn(move || {
-                let mut tick_count = 0u64;
                 let mut need_fast_reconnect = false;
                 let mut last_fast_reconnect = Instant::now() - Duration::from_secs(5);
+                let mut last_reconnect = Instant::now();
                 while !stop_w.load(Ordering::Relaxed) {
                     WRITER_HEARTBEAT_MS.store(monotonic_ms(), Ordering::Relaxed);
                     let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if need_fast_reconnect && last_fast_reconnect.elapsed() >= Duration::from_secs(1) {
                             last_fast_reconnect = Instant::now();
+                            last_reconnect = Instant::now();
                             need_fast_reconnect = false;
                             sink_w.try_reconnect();
                         }
@@ -623,7 +639,7 @@ impl BridgeServer {
                             let (lock, cvar) = &*latest_w;
                             let mut g = lock.lock().unwrap();
                             if g.is_none() {
-                                let (ng, _) = cvar.wait_timeout(g, Duration::from_millis(25)).unwrap();
+                                let (ng, _) = cvar.wait_timeout(g, Duration::from_millis(250)).unwrap();
                                 g = ng;
                             }
                             g.take()
@@ -632,13 +648,13 @@ impl BridgeServer {
                             if sink_w.push_raw_frame(&f).is_err() {
                                 need_fast_reconnect = true;
                             }
-                        } else if tick_count % 2 == 0 {
+                        } else {
                             sink_w.refresh_idle_and_latches();
                         }
-                        if tick_count % 80 == 0 {
+                        if last_reconnect.elapsed() >= Duration::from_secs(20) {
+                            last_reconnect = Instant::now();
                             sink_w.try_reconnect();
                         }
-                        tick_count += 1;
                     }));
                     if let Err(payload) = step_res {
                         let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -699,7 +715,7 @@ impl BridgeServer {
                             });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(15));
+                            std::thread::sleep(Duration::from_millis(100));
                         }
                         Err(_) => break,
                     }

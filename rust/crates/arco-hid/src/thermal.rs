@@ -64,6 +64,26 @@ mod imp {
     fn load_dchu() -> &'static DchuApi {
         DCHU.get_or_init(|| {
             let mut candidates: Vec<PathBuf> = Vec::new();
+            // Prefer the newest Windows-installed ACPIBridge DriverStore copy so OS driver updates take effect.
+            if let Ok(entries) = std::fs::read_dir(r"C:\Windows\System32\DriverStore\FileRepository") {
+                let mut driver_dlls: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_lowercase();
+                    if name.starts_with("acpibridge") {
+                        let p = ent.path().join("InsydeDCHU.dll");
+                        if p.exists() {
+                            let mtime = std::fs::metadata(&p)
+                                .and_then(|m| m.modified())
+                                .unwrap_or(std::time::UNIX_EPOCH);
+                            driver_dlls.push((mtime, p));
+                        }
+                    }
+                }
+                driver_dlls.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, p) in driver_dlls {
+                    candidates.push(p);
+                }
+            }
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
                     candidates.push(dir.join("InsydeDCHU.dll"));
@@ -71,14 +91,6 @@ mod imp {
             }
             if let Ok(local) = std::env::var("LOCALAPPDATA") {
                 candidates.push(PathBuf::from(local).join("Arcobocconotto").join("InsydeDCHU.dll"));
-            }
-            if let Ok(entries) = std::fs::read_dir(r"C:\Windows\System32\DriverStore\FileRepository") {
-                for ent in entries.flatten() {
-                    let name = ent.file_name().to_string_lossy().to_lowercase();
-                    if name.starts_with("acpibridge") {
-                        candidates.push(ent.path().join("InsydeDCHU.dll"));
-                    }
-                }
             }
 
             for path in candidates {

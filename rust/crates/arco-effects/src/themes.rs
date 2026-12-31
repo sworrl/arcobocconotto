@@ -7,6 +7,8 @@ use tokio::sync::watch;
 use arco_core::Color;
 use arco_hid::{Fleet, KEYBOARD_ZONE};
 
+use crate::modifiers::ModifierDriver;
+
 pub const ARGB_ZONES: [usize; 4] = [8, 10, 11, 12];
 pub const RAM_ZONES: [usize; 4] = [0, 1, 2, 3];
 pub const GPU_ZONE: usize = 4;
@@ -213,6 +215,7 @@ pub fn blend_palette(palette: &[Color], pos: f64) -> Color {
 }
 
 pub async fn run_theme_motion(
+    theme_id: &str,
     mut cancel: watch::Receiver<bool>,
     fleet: Arc<Fleet>,
     palette_hex: &[&str],
@@ -220,46 +223,50 @@ pub async fn run_theme_motion(
     speed: f64,
 ) {
     let palette = smooth_lift_palette(&parse_hex_slice(palette_hex));
+    let mut mods = ModifierDriver::new(theme_id);
     match motion {
-        MotionType::Chaser => run_theme_chaser(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Breathing => run_theme_breathing(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Rain => run_theme_rain(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Comet => run_theme_comet(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Shimmer => run_theme_shimmer(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::StrobeGlitch => run_theme_strobe_glitch(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Aurora => run_theme_aurora(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Ember => run_theme_ember(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Pulse => run_theme_pulse(&mut cancel, &fleet, &palette, speed).await,
-        MotionType::Wave => run_theme_wave(&mut cancel, &fleet, &palette, speed).await,
+        MotionType::Chaser => run_theme_chaser(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Breathing => run_theme_breathing(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Rain => run_theme_rain(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Comet => run_theme_comet(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Shimmer => run_theme_shimmer(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::StrobeGlitch => run_theme_strobe_glitch(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Aurora => run_theme_aurora(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Ember => run_theme_ember(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Pulse => run_theme_pulse(&mut cancel, &fleet, &palette, speed, &mut mods).await,
+        MotionType::Wave => run_theme_wave(&mut cancel, &fleet, &palette, speed, &mut mods).await,
     }
 }
 
-async fn run_theme_wave(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_wave(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.014 * speed;
+                mods.step(0.030);
+                t += 0.014 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (i, &zi) in RAM_ZONES.iter().enumerate() {
                     let buf: Vec<Color> = (0..5)
-                        .map(|j| blend_palette(palette, t * 0.9 + i as f64 * 0.35 + j as f64 * 0.10))
+                        .map(|j| blend_palette(pal, t * 0.9 + i as f64 * 0.35 + j as f64 * 0.10))
                         .collect();
                     arrays.insert(zi, buf);
                 }
-                let mouse_col = blend_palette(palette, t * 0.8 + 1.2);
+                let mouse_col = blend_palette(pal, t * 0.8 + 1.2);
                 arrays.insert(5, vec![mouse_col]);
                 arrays.insert(6, vec![mouse_col]);
-                arrays.insert(7, (0..9).map(|j| blend_palette(palette, t * 0.9 + j as f64 * 0.12)).collect());
-                arrays.insert(GPU_ZONE, vec![blend_palette(palette, t * 0.75 + 1.8)]);
-                let mobo = blend_palette(palette, t * 0.7 + 0.5);
+                arrays.insert(7, (0..9).map(|j| blend_palette(pal, t * 0.9 + j as f64 * 0.12)).collect());
+                arrays.insert(GPU_ZONE, vec![blend_palette(pal, t * 0.75 + 1.8)]);
+                let mobo = blend_palette(pal, t * 0.7 + 0.5);
                 arrays.insert(MOBO_ONBOARD_ZONE, vec![mobo, mobo]);
                 for (i, &zi) in ARGB_ZONES.iter().enumerate() {
                     let n = fleet.zones[zi].led_count.max(1);
                     let buf: Vec<Color> = (0..n)
-                        .map(|j| blend_palette(palette, t * 0.85 + i as f64 * 0.45 + (j as f64 / n as f64) * 1.2))
+                        .map(|j| blend_palette(pal, t * 0.85 + i as f64 * 0.45 + (j as f64 / n as f64) * 1.2))
                         .collect();
                     arrays.insert(zi, buf);
                 }
@@ -267,40 +274,45 @@ async fn run_theme_wave(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palet
                 for j in 0..126usize {
                     let col_idx = j % 21;
                     let row_idx = j / 21;
-                    kbuf.push(blend_palette(palette, t * 0.85 + col_idx as f64 * 0.07 + row_idx as f64 * 0.12 + 0.8));
+                    kbuf.push(blend_palette(pal, t * 0.85 + col_idx as f64 * 0.07 + row_idx as f64 * 0.12 + 0.8));
                 }
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_chaser(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_chaser(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.016 * speed;
+                mods.step(0.030);
+                t += 0.016 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 let kbuf: Vec<Color> = (0..126usize)
-                    .map(|j| blend_palette(palette, t * 1.1 - (j % 21) as f64 * 0.09 + (j / 21) as f64 * 0.08))
+                    .map(|j| blend_palette(pal, t * 1.1 - (j % 21) as f64 * 0.09 + (j / 21) as f64 * 0.08))
                     .collect();
                 arrays.insert(KEYBOARD_ZONE, kbuf);
                 let smooth_list = [0, 1, 2, 3, 5, 6, 7, 4, 9];
                 for (idx, &zi) in smooth_list.iter().enumerate() {
                     let n = fleet.zones[zi].led_count;
-                    arrays.insert(zi, (0..n).map(|i| blend_palette(palette, t * 0.8 + idx as f64 * 0.25 + i as f64 * 0.08)).collect());
+                    arrays.insert(zi, (0..n).map(|i| blend_palette(pal, t * 0.8 + idx as f64 * 0.25 + i as f64 * 0.08)).collect());
                 }
                 for (fan_idx, &zi) in ARGB_ZONES.iter().enumerate() {
                     let n = fleet.zones[zi].led_count.max(1);
-                    let head_pos = (t * 6.0 + fan_idx as f64 * 3.5) % n as f64;
-                    let ch_col = blend_palette(palette, t * 0.5 + fan_idx as f64 * 0.7);
-                    let bg_col = blend_palette(palette, t * 0.5 + fan_idx as f64 * 0.7 + 1.5).scale(0.38);
+                    let nf = n as f64;
+                    let head_pos = (t * 6.0 + fan_idx as f64 * 3.5).rem_euclid(nf);
+                    let ch_col = blend_palette(pal, t * 0.5 + fan_idx as f64 * 0.7);
+                    let bg_col = blend_palette(pal, t * 0.5 + fan_idx as f64 * 0.7 + 1.5).scale(0.38);
                     let buf: Vec<Color> = (0..n).map(|i| {
-                        let dist = (head_pos - i as f64 + n as f64) % n as f64;
+                        let dist = (head_pos - i as f64).rem_euclid(nf);
                         if dist < 6.0 {
                             let fade = ((dist / 6.0) * (std::f64::consts::PI / 2.0)).cos();
                             bg_col.blend(ch_col, fade * fade)
@@ -310,22 +322,26 @@ async fn run_theme_chaser(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, pal
                     }).collect();
                     arrays.insert(zi, buf);
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_breathing(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_breathing(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015 * speed;
-                let primary = blend_palette(palette, t * 0.35);
-                let secondary = blend_palette(palette, t * 0.35 + palette.len() as f64 / 2.0);
+                mods.step(0.030);
+                t += 0.015 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
+                let primary = blend_palette(pal, t * 0.35);
+                let secondary = blend_palette(pal, t * 0.35 + pal.len() as f64 / 2.0);
                 let sine = ((t * 1.2).sin() + 1.0) / 2.0;
                 let intensity = 0.52 + sine * 0.48;
                 let col1 = primary.scale(intensity);
@@ -342,26 +358,30 @@ async fn run_theme_breathing(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, 
                     primary.blend(secondary, mix).scale(intensity)
                 }).collect();
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_rain(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_rain(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.018 * speed;
+                mods.step(0.030);
+                t += 0.018 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (fan_idx, &zi) in ARGB_ZONES.iter().enumerate() {
                     let n = fleet.zones[zi].led_count.max(1);
                     let buf: Vec<Color> = (0..n).map(|i| {
                         let wave = ((t * 2.4 - i as f64 * 0.45 + fan_idx as f64 * 1.1).sin() + 1.0) / 2.0;
-                        let col = blend_palette(palette, t * 0.3 + i as f64 / n as f64 + fan_idx as f64 * 0.4);
+                        let col = blend_palette(pal, t * 0.3 + i as f64 / n as f64 + fan_idx as f64 * 0.4);
                         col.scale(0.42 + 0.58 * wave.powf(1.5))
                     }).collect();
                     arrays.insert(zi, buf);
@@ -369,14 +389,14 @@ async fn run_theme_rain(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palet
                 for (i, &zi) in RAM_ZONES.iter().enumerate() {
                     let buf: Vec<Color> = (0..5).map(|led| {
                         let wave = ((t * 2.2 - led as f64 * 0.65 + i as f64 * 0.8).sin() + 1.0) / 2.0;
-                        let col = blend_palette(palette, t * 0.35 + i as f64 * 0.3 + led as f64 * 0.15);
+                        let col = blend_palette(pal, t * 0.35 + i as f64 * 0.3 + led as f64 * 0.15);
                         col.scale(0.45 + 0.55 * wave)
                     }).collect();
                     arrays.insert(zi, buf);
                 }
                 for &zi in &[5, 6, 7, 4, 9] {
                     let n = fleet.zones[zi].led_count;
-                    arrays.insert(zi, (0..n).map(|i| blend_palette(palette, t * 0.4 + zi as f64 * 0.2 + i as f64 * 0.1)).collect());
+                    arrays.insert(zi, (0..n).map(|i| blend_palette(pal, t * 0.4 + zi as f64 * 0.2 + i as f64 * 0.1)).collect());
                 }
                 let mut kbuf = vec![Color::BLACK; 126];
                 for col_idx in 0..21usize {
@@ -388,8 +408,8 @@ async fn run_theme_rain(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palet
                     let head1 = (t * spd1 + off1).rem_euclid(9.0) - 1.5;
                     let head2 = (t * spd2 + off2).rem_euclid(9.0) - 1.5;
 
-                    let base_col = blend_palette(palette, t * 0.25 + cf * 0.08);
-                    let crest_col = blend_palette(palette, t * 0.25 + cf * 0.08 + 1.0);
+                    let base_col = blend_palette(pal, t * 0.25 + cf * 0.08);
+                    let crest_col = blend_palette(pal, t * 0.25 + cf * 0.08 + 1.0);
                     let tip_col = crest_col.blend(Color::WHITE, 0.45);
                     let bg_col = base_col.scale(0.06);
 
@@ -415,20 +435,24 @@ async fn run_theme_rain(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palet
                     }
                 }
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_comet(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_comet(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(28));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.016 * speed;
+                mods.step(0.028);
+                t += 0.016 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     if zi == KEYBOARD_ZONE || z.led_count == 0 {
@@ -438,15 +462,15 @@ async fn run_theme_comet(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, pale
                     let buf: Vec<Color> = (0..n).map(|i| {
                         let coord = zi as f64 * 0.25 + i as f64 / (n as f64).max(1.0);
                         let wave = ((t * 1.8 - coord * 2.0 * std::f64::consts::PI).sin() + 1.0) / 2.0;
-                        blend_palette(palette, t * 0.4 + coord * 0.5).scale(0.45 + 0.55 * wave.powf(1.6))
+                        blend_palette(pal, t * 0.4 + coord * 0.5).scale(0.45 + 0.55 * wave.powf(1.6))
                     }).collect();
                     arrays.insert(zi, buf);
                 }
                 let mut kbuf = vec![Color::BLACK; 126];
-                let crest_x = (t * 6.5) % 26.0 - 2.5;
-                let head_col = blend_palette(palette, t * 0.45);
-                let tail_col = blend_palette(palette, t * 0.45 + 0.8);
-                let bg_col = blend_palette(palette, t * 0.45 + 1.6).scale(0.45);
+                let crest_x = (t * 6.5).rem_euclid(26.0) - 2.5;
+                let head_col = blend_palette(pal, t * 0.45);
+                let tail_col = blend_palette(pal, t * 0.45 + 0.8);
+                let bg_col = blend_palette(pal, t * 0.45 + 1.6).scale(0.45);
                 for row in 0..6usize {
                     for col in 0..21usize {
                         let proj = col as f64 + row as f64 * 0.6;
@@ -461,23 +485,27 @@ async fn run_theme_comet(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, pale
                     }
                 }
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_shimmer(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_shimmer(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015 * speed;
+                mods.step(0.030);
+                t += 0.015 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
-                let base_col = blend_palette(palette, t * 0.25);
-                let accent_col = blend_palette(palette, t * 0.25 + 1.2);
+                let base_col = blend_palette(pal, t * 0.25);
+                let accent_col = blend_palette(pal, t * 0.25 + 1.2);
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     let buf: Vec<Color> = (0..z.led_count).map(|i| {
                         let noise = (((zi * 7 + i * 5) as f64 * 0.45 + t * 1.6).sin()
@@ -487,94 +515,110 @@ async fn run_theme_shimmer(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, pa
                     }).collect();
                     arrays.insert(zi, buf);
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_strobe_glitch(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_strobe_glitch(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.016 * speed;
+                mods.step(0.030);
+                t += 0.016 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     let buf: Vec<Color> = (0..z.led_count).map(|i| {
                         let w1 = (t * 1.4 + zi as f64 * 0.5 + i as f64 * 0.14).sin();
                         let w2 = (t * 2.1 - zi as f64 * 0.3 + i as f64 * 0.22).sin();
                         let phase = t * 0.45 + (w1 + w2 + 2.0) * 0.35;
-                        let col = blend_palette(palette, phase);
+                        let col = blend_palette(pal, phase);
                         col.scale(0.58 + 0.42 * ((w1 + 1.0) / 2.0))
                     }).collect();
                     arrays.insert(zi, buf);
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_aurora(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_aurora(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015 * speed;
+                mods.step(0.030);
+                t += 0.015 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     let buf: Vec<Color> = (0..z.led_count).map(|i| {
                         let w1 = (t * 0.75 + zi as f64 * 0.5 + i as f64 * 0.12).sin();
                         let w2 = (t * 0.45 - zi as f64 * 0.35 + i as f64 * 0.07).cos();
                         let val = (w1 + w2 + 2.0) / 4.0;
-                        blend_palette(palette, t * 0.25 + val * palette.len() as f64)
+                        blend_palette(pal, t * 0.25 + val * pal.len() as f64)
                     }).collect();
                     arrays.insert(zi, buf);
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_ember(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_ember(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015 * speed;
+                mods.step(0.030);
+                t += 0.015 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     let buf: Vec<Color> = (0..z.led_count).map(|i| {
                         let noise = (t * 1.2 + i as f64 * 0.25 + zi as f64 * 0.6).sin()
                             * (t * 0.85 - i as f64 * 0.15).cos();
                         let intensity = 0.55 + 0.45 * (noise + 1.0) / 2.0;
-                        let col = blend_palette(palette, t * 0.2 + (1.0 - intensity) * (palette.len().saturating_sub(1) as f64));
+                        let col = blend_palette(pal, t * 0.2 + (1.0 - intensity) * (pal.len().saturating_sub(1) as f64));
                         col.scale(intensity)
                     }).collect();
                     arrays.insert(zi, buf);
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_theme_pulse(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64) {
+async fn run_theme_pulse(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, palette: &[Color], speed: f64, mods: &mut ModifierDriver) {
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let mut t = 0.0f64;
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015 * speed;
+                mods.step(0.030);
+                t += 0.015 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() { active_pal = mods.transform_palette(palette); active_pal.as_slice() } else { palette };
                 let mut arrays = HashMap::new();
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     let buf: Vec<Color> = (0..z.led_count).map(|i| {
@@ -585,10 +629,11 @@ async fn run_theme_pulse(cancel: &mut watch::Receiver<bool>, fleet: &Fleet, pale
                         };
                         let swell = ((t * 1.4 - spatial).sin() + 1.0) / 2.0;
                         let intensity = 0.58 + 0.42 * swell;
-                        blend_palette(palette, t * 0.35 + spatial * 0.25).scale(intensity)
+                        blend_palette(pal, t * 0.35 + spatial * 0.25).scale(intensity)
                     }).collect();
                     arrays.insert(zi, buf);
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }

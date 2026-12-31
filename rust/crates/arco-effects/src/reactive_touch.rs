@@ -286,23 +286,58 @@ pub fn render_extra_touch_cell(name: &str, row: usize, col: usize, t: f64, snap:
             out
         }
         "key_gravity_well" => {
-            let mut out = Color::new(10, 6, 22);
+            let mut out = if snap.shift_held {
+                Color::new(4, 14, 28)
+            } else if snap.caps_lock {
+                Color::new(18, 6, 4)
+            } else {
+                Color::new(10, 6, 22)
+            };
             for rp in &snap.ripples {
                 let age = snap.now.duration_since(rp.start).as_secs_f64();
                 if !(0.0..=1.6).contains(&age) { continue; }
                 let d = (cf - rp.col).hypot((rf - rp.row) * 1.45);
-                let target_r = (7.2 - age * 5.2).max(0.4);
-                let ring = (d - target_r).abs();
-                if ring < 1.75 {
-                    let ang = (rf - rp.row).atan2(cf - rp.col);
-                    let spiral = 0.55 + 0.45 * (ang * 2.0 + t * 7.5 - d).sin();
-                    let amp = (1.0 - ring / 1.75) * (1.0 - age / 1.6) * spiral;
-                    let ac = Color::new(155, 93, 229).blend(Color::new(255, 165, 28), ((7.2 - target_r) / 7.2).clamp(0.0, 1.0));
-                    out = add_color(out, ac.scale(amp));
-                }
-                if d < 0.9 && age > 0.95 {
-                    let flash = (1.0 - (age - 0.95) / 0.65).max(0.0);
-                    out = add_color(out, Color::new(255, 235, 120).scale(flash * (1.0 - d / 0.9)));
+                if snap.shift_held {
+                    // Hawking White-Hole outward expulsion
+                    let target_r = 0.4 + age * 5.8;
+                    let ring = (d - target_r).abs();
+                    if ring < 1.85 {
+                        let ang = (rf - rp.row).atan2(cf - rp.col);
+                        let spiral = 0.55 + 0.45 * (ang * 2.0 + t * 8.5 + d).sin();
+                        let amp = (1.0 - ring / 1.85) * (1.0 - age / 1.6) * spiral;
+                        let ac = Color::new(0, 240, 255).blend(Color::new(224, 176, 255), (target_r / 8.0).clamp(0.0, 1.0));
+                        out = add_color(out, ac.scale(amp * 1.15));
+                    }
+                    if d < 1.3 && age < 0.45 {
+                        let flash = (1.0 - age / 0.45).max(0.0);
+                        out = add_color(out, Color::new(220, 250, 255).scale(flash * (1.0 - d / 1.3)));
+                    }
+                } else {
+                    let target_r = (7.2 - age * 5.2).max(0.4);
+                    let ring = (d - target_r).abs();
+                    if ring < 1.75 {
+                        let ang = (rf - rp.row).atan2(cf - rp.col);
+                        let spiral = 0.55 + 0.45 * (ang * 2.0 + t * 7.5 - d).sin();
+                        let amp = (1.0 - ring / 1.75) * (1.0 - age / 1.6) * spiral;
+                        let ac = if snap.caps_lock {
+                            Color::new(255, 45, 0).blend(Color::new(255, 220, 0), ((7.2 - target_r) / 7.2).clamp(0.0, 1.0))
+                        } else {
+                            Color::new(155, 93, 229).blend(Color::new(255, 165, 28), ((7.2 - target_r) / 7.2).clamp(0.0, 1.0))
+                        };
+                        out = add_color(out, ac.scale(amp));
+                    }
+                    if snap.caps_lock {
+                        let inner_r = (4.0 - age * 3.2).max(0.35);
+                        let inner_ring = (d - inner_r).abs();
+                        if inner_ring < 1.05 {
+                            let ia = (1.0 - inner_ring / 1.05) * (1.0 - age / 1.6);
+                            out = add_color(out, Color::new(255, 230, 80).scale(ia * 0.9));
+                        }
+                    }
+                    if d < 0.9 && age > 0.95 {
+                        let flash = (1.0 - (age - 0.95) / 0.65).max(0.0);
+                        out = add_color(out, Color::new(255, 235, 120).scale(flash * (1.0 - d / 0.9)));
+                    }
                 }
             }
             out
@@ -334,12 +369,10 @@ pub fn render_extra_touch_cell(name: &str, row: usize, col: usize, t: f64, snap:
                 if row_match {
                     let jitter = ((t * 85.0 + cf * 5.0).sin() > 0.25) as i32 as f64;
                     let fade = (1.0 - age / 0.65) * (0.55 + 0.45 * jitter);
-                    let gc = if (col + (t * 25.0) as usize) % 3 == 0 {
-                        Color::new(0, 240, 255)
-                    } else if (col + (t * 25.0) as usize) % 3 == 1 {
-                        Color::new(255, 0, 127)
-                    } else {
-                        Color::new(252, 232, 3)
+                    let gc = match (col as i64 + (t * 25.0).floor() as i64).rem_euclid(3) {
+                        0 => Color::new(0, 240, 255),
+                        1 => Color::new(255, 0, 127),
+                        _ => Color::new(252, 232, 3),
                     };
                     out = out.blend(gc, fade * 0.90);
                 }
@@ -471,74 +504,165 @@ pub fn render_extra_touch_cell(name: &str, row: usize, col: usize, t: f64, snap:
     }
 }
 
+pub(crate) fn is_extra_touch_theme(name: &str) -> bool {
+    EXTRA_REACTIVE_THEMES.iter().any(|t| t.id == name)
+}
+
+pub(crate) struct FluidPondSim {
+    h: [[f64; 21]; 6],
+    prev: [[f64; 21]; 6],
+    last_t: f64,
+    seen_press: u64,
+    wave_active: bool,
+}
+
+impl FluidPondSim {
+    pub(crate) fn new() -> Self {
+        Self {
+            h: [[0.0; 21]; 6],
+            prev: [[0.0; 21]; 6],
+            last_t: -1.0,
+            seen_press: 0,
+            wave_active: false,
+        }
+    }
+
+    pub(crate) fn step(&mut self, t: f64, snap: &ReactiveSnapshot) {
+        if self.last_t >= 0.0 && (t - self.last_t).abs() <= 0.015 {
+            return;
+        }
+        self.last_t = t;
+        let impulse = if snap.shift_held { 1.85 } else { 1.15 };
+        let damping = if snap.caps_lock { 0.972 } else { 0.945 };
+        if snap.press_count != self.seen_press {
+            self.seen_press = snap.press_count;
+            for &(rr, rc, ts, _) in snap.recent_trail.iter().rev().take(3) {
+                if snap.now.duration_since(ts).as_secs_f64() < 0.08 {
+                    self.h[rr.round().clamp(0.0, 5.0) as usize][rc.round().clamp(0.0, 20.0) as usize] += impulse;
+                    self.wave_active = true;
+                }
+            }
+        }
+        if self.wave_active {
+            let mut next = [[0.0f64; 21]; 6];
+            let mut any = false;
+            for r in 0..6usize {
+                for c in 0..21usize {
+                    let up = self.h[r.saturating_sub(1)][c];
+                    let dn = self.h[(r + 1).min(5)][c];
+                    let lf = self.h[r][c.saturating_sub(1)];
+                    let rt = self.h[r][(c + 1).min(20)];
+                    let v = ((up + dn + lf + rt) * 0.5 - self.prev[r][c]) * damping;
+                    if v.abs() < 0.002 {
+                        next[r][c] = 0.0;
+                    } else {
+                        next[r][c] = v.clamp(-1.4, 1.4);
+                        any = true;
+                    }
+                }
+            }
+            self.prev = self.h;
+            self.h = next;
+            self.wave_active = any;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cell(&self, r: usize, c: usize) -> f64 {
+        self.h[r][c]
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.wave_active
+    }
+}
+
+pub(crate) struct WildfireSim {
+    fire: [[f64; 21]; 6],
+    last_t: f64,
+    active: bool,
+}
+
+impl WildfireSim {
+    pub(crate) fn new() -> Self {
+        Self {
+            fire: [[0.0; 21]; 6],
+            last_t: -1.0,
+            active: false,
+        }
+    }
+
+    pub(crate) fn step(&mut self, t: f64, snap: &ReactiveSnapshot) {
+        if self.last_t >= 0.0 && (t - self.last_t).abs() <= 0.020 {
+            return;
+        }
+        self.last_t = t;
+        let spread_gain = if snap.shift_held { 0.94 } else { 0.88 };
+        let decay = if snap.caps_lock { 0.96 } else { 0.92 };
+        let mut next = [[0.0f64; 21]; 6];
+        let mut any = false;
+        for r in 0..6usize {
+            for c in 0..21usize {
+                let nbr = self.fire[r.saturating_sub(1)][c]
+                    .max(self.fire[(r + 1).min(5)][c])
+                    .max(self.fire[r][c.saturating_sub(1)])
+                    .max(self.fire[r][(c + 1).min(20)]);
+                let spread = if nbr > 0.25 { nbr * spread_gain } else { 0.0 };
+                let mut v = (self.fire[r][c] * decay).max(spread).clamp(0.0, 1.0);
+                if let Some(age) = eval_press_age(snap, r, c) {
+                    if age < 0.14 {
+                        v = 1.0;
+                    }
+                }
+                if v > 0.02 {
+                    any = true;
+                }
+                next[r][c] = v;
+            }
+        }
+        self.fire = next;
+        self.active = any;
+    }
+
+    #[inline]
+    pub(crate) fn cell(&self, r: usize, c: usize) -> f64 {
+        self.fire[r][c]
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
 pub async fn run_extra_reactive_touch(name: &str, cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) -> bool {
     if !EXTRA_REACTIVE_THEMES.iter().any(|t| t.id == name) {
         return false;
     }
     if name == "key_fluid_pond" {
-        let mut h = [[0.0f64; 21]; 6];
-        let mut prev = [[0.0f64; 21]; 6];
-        let mut last_t = -1.0f64;
-        let mut seen_press = 0u64;
-        run_reactive_loop(cancel, fleet, move |row, col, t, snap| {
-            if row == 0 && col == 0 && (last_t < 0.0 || t - last_t > 0.015) {
-                last_t = t;
-                if snap.press_count != seen_press {
-                    seen_press = snap.press_count;
-                    for &(rr, rc, ts, _) in snap.recent_trail.iter().rev().take(3) {
-                        if snap.now.duration_since(ts).as_secs_f64() < 0.08 {
-                            h[rr.round().clamp(0.0, 5.0) as usize][rc.round().clamp(0.0, 20.0) as usize] += 1.15;
-                        }
-                    }
-                }
-                let mut next = [[0.0f64; 21]; 6];
-                for r in 0..6usize {
-                    for c in 0..21usize {
-                        let up = h[r.saturating_sub(1)][c];
-                        let dn = h[(r + 1).min(5)][c];
-                        let lf = h[r][c.saturating_sub(1)];
-                        let rt = h[r][(c + 1).min(20)];
-                        let v = ((up + dn + lf + rt) * 0.5 - prev[r][c]) * 0.945;
-                        next[r][c] = if v.abs() < 0.002 { 0.0 } else { v.clamp(-1.4, 1.4) };
-                    }
-                }
-                prev = h;
-                h = next;
+        let mut sim = FluidPondSim::new();
+        run_reactive_loop("key_fluid_pond", cancel, fleet, move |row, col, t, snap| {
+            if row == 0 && col == 0 {
+                sim.step(t, snap);
             }
-            render_extra_touch_cell("key_fluid_pond", row, col, t, snap, h[row][col])
+            render_extra_touch_cell("key_fluid_pond", row, col, t, snap, sim.cell(row, col))
         }).await;
         return true;
     }
     if name == "key_wildfire" {
-        let mut fire = [[0.0f64; 21]; 6];
-        let mut last_t = -1.0f64;
-        run_reactive_loop(cancel, fleet, move |row, col, t, snap| {
-            if row == 0 && col == 0 && (last_t < 0.0 || t - last_t > 0.020) {
-                last_t = t;
-                let mut next = [[0.0f64; 21]; 6];
-                for r in 0..6usize {
-                    for c in 0..21usize {
-                        let nbr = fire[r.saturating_sub(1)][c]
-                            .max(fire[(r + 1).min(5)][c])
-                            .max(fire[r][c.saturating_sub(1)])
-                            .max(fire[r][(c + 1).min(20)]);
-                        let spread = if nbr > 0.25 { nbr * 0.88 } else { 0.0 };
-                        next[r][c] = (fire[r][c] * 0.92).max(spread).clamp(0.0, 1.0);
-                        if let Some(age) = eval_press_age(snap, r, c) {
-                            if age < 0.14 {
-                                next[r][c] = 1.0;
-                            }
-                        }
-                    }
-                }
-                fire = next;
+        let mut sim = WildfireSim::new();
+        run_reactive_loop("key_wildfire", cancel, fleet, move |row, col, t, snap| {
+            if row == 0 && col == 0 {
+                sim.step(t, snap);
             }
-            render_extra_touch_cell("key_wildfire", row, col, t, snap, fire[row][col])
+            render_extra_touch_cell("key_wildfire", row, col, t, snap, sim.cell(row, col))
         }).await;
         return true;
     }
     let eff = name.to_string();
-    run_reactive_loop(cancel, fleet, move |row, col, t, snap| {
+    let eff_id = name.to_string();
+    run_reactive_loop(&eff_id, cancel, fleet, move |row, col, t, snap| {
         render_extra_touch_cell(&eff, row, col, t, snap, 0.0)
     }).await;
     true
@@ -567,6 +691,9 @@ mod tests {
             last_key_time: None,
             last_mouse_click: None,
             keys_per_sec: 0.0,
+            shift_held: false,
+            shift_side: 0,
+            caps_lock: false,
         };
         let mut active = idle.clone();
         let ts = now - std::time::Duration::from_millis(120);

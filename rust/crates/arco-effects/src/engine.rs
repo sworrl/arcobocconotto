@@ -26,6 +26,12 @@ use crate::weather::run_weather_effect;
 
 static GLOBAL_AUDIO: LazyLock<RwLock<(AudioState, Instant)>> =
     LazyLock::new(|| RwLock::new((AudioState::default(), Instant::now() - Duration::from_secs(60))));
+static LAST_NON_MUSIC_EFFECT: LazyLock<RwLock<String>> =
+    LazyLock::new(|| RwLock::new("weather_metrics".to_string()));
+
+pub(crate) fn current_last_non_music_effect() -> String {
+    LAST_NON_MUSIC_EFFECT.read().unwrap().clone()
+}
 
 pub fn current_engine_audio_merged<F: FnOnce() -> AudioState>(capture_fn: F) -> AudioState {
     let pushed = GLOBAL_AUDIO.read().unwrap().clone();
@@ -170,6 +176,12 @@ pub struct EffectEngine {
     inner: Mutex<EngineInner>,
 }
 
+fn uses_native_audio_render(effect_name: &str) -> bool {
+    is_dedicated_music_effect(effect_name)
+        || ((effect_name == "game_generative" || effect_name == "controller_hud")
+            && arco_media::get_music_audio_config().game_music_fusion != "off")
+}
+
 impl EffectEngine {
     pub fn new(fleet: Arc<Fleet>, rt_handle: tokio::runtime::Handle) -> Arc<Self> {
         let (direct_tx, direct_rx) = mpsc::channel(32);
@@ -232,6 +244,9 @@ impl EffectEngine {
             let mut inner = self.inner.lock().unwrap();
             inner.previous_effect = prev.clone();
             inner.previous_args = prev_args.clone();
+            if !is_dedicated_music_effect(&prev) {
+                *LAST_NON_MUSIC_EFFECT.write().unwrap() = prev.clone();
+            }
         }
         if is_transient_effect(&st.active_effect) || is_dedicated_music_effect(&st.active_effect) {
             if !prev.is_empty() && !is_transient_effect(&prev) && !is_dedicated_music_effect(&prev) && has_effect(&prev) {
@@ -287,6 +302,7 @@ impl EffectEngine {
         if !is_transient_effect(name) && !is_dedicated_music_effect(name) {
             inner.previous_effect = name.to_string();
             inner.previous_args = args.to_vec();
+            *LAST_NON_MUSIC_EFFECT.write().unwrap() = name.to_string();
         }
         if persist_active {
             self.save_state_locked(inner);
@@ -299,7 +315,7 @@ impl EffectEngine {
             bands: aud.bands,
             bands20: aud.bands20,
             active: aud.level > 0.015,
-            is_music_effect: is_dedicated_music_effect(name),
+            is_music_effect: uses_native_audio_render(name),
         });
 
         let eff_name = name.to_string();
@@ -415,7 +431,7 @@ impl EffectEngine {
             bands: state.bands,
             bands20: state.bands20,
             active: state.level > 0.015,
-            is_music_effect: is_dedicated_music_effect(&eff),
+            is_music_effect: uses_native_audio_render(&eff),
         });
     }
 
@@ -570,7 +586,7 @@ async fn run_effect_by_name(
         return;
     }
     if let Some(theme) = ALL_THEMES.iter().find(|t| t.id == name) {
-        run_theme_motion(cancel, fleet, theme.palette_hex, theme.motion, theme.speed).await;
+        run_theme_motion(theme.id, cancel, fleet, theme.palette_hex, theme.motion, theme.speed).await;
     }
 }
 

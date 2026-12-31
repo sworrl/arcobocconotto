@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::keyboards::{
-    detect_hid_lamparray_devices, DetectedHidDevice, LinuxSysfsKeyboardDriver, QmkOpenRgbDriver,
+    discover_all_hid_platforms, DetectedHidDevice, LinuxSysfsKeyboardDriver, QmkOpenRgbDriver,
     WootingHidDriver,
 };
 use crate::openrgb::{map_keyboard_21x6_to_openrgb_device, OpenRgbClient, OpenRgbDeviceMeta};
@@ -118,6 +118,7 @@ struct HubHandle {
     state: Mutex<SharedState>,
     frame_slot: (Mutex<Option<PlatformFrame>>, Condvar),
     started: AtomicBool,
+    has_active_sinks: AtomicBool,
 }
 
 static HUB: LazyLock<Arc<HubHandle>> = LazyLock::new(|| {
@@ -125,6 +126,7 @@ static HUB: LazyLock<Arc<HubHandle>> = LazyLock::new(|| {
         state: Mutex::new(SharedState::default()),
         frame_slot: (Mutex::new(None), Condvar::new()),
         started: AtomicBool::new(false),
+        has_active_sinks: AtomicBool::new(false),
     })
 });
 
@@ -642,7 +644,7 @@ fn run_platform_hub(hub: Arc<HubHandle>) {
     loop {
         let (cfg, do_rescan, rebuild_orgb) = {
             let mut st = hub.state.lock().unwrap();
-            let rescan = st.rescan_requested || last_auto_rescan.elapsed() >= Duration::from_secs(15);
+            let rescan = st.rescan_requested || last_auto_rescan.elapsed() >= Duration::from_secs(60);
             let rebuild = st.config_dirty;
             st.rescan_requested = false;
             st.config_dirty = false;
@@ -668,22 +670,26 @@ fn run_platform_hub(hub: Arc<HubHandle>) {
 
         if do_rescan {
             last_auto_rescan = Instant::now();
-            if cfg.wooting_hid_enabled && wooting.is_none() {
-                wooting = WootingHidDriver::discover();
-            } else if !cfg.wooting_hid_enabled {
+            let want_wooting = cfg.wooting_hid_enabled && wooting.is_none();
+            let want_qmk = cfg.qmk_openrgb_hid_enabled && qmk.is_none();
+            if !cfg.wooting_hid_enabled {
                 wooting = None;
             }
-            if cfg.qmk_openrgb_hid_enabled && qmk.is_none() {
-                qmk = QmkOpenRgbDriver::discover();
-            } else if !cfg.qmk_openrgb_hid_enabled {
+            if !cfg.qmk_openrgb_hid_enabled {
                 qmk = None;
+            }
+            let (found_w, found_q, lamparrays) = discover_all_hid_platforms(want_wooting, want_qmk);
+            if found_w.is_some() {
+                wooting = found_w;
+            }
+            if found_q.is_some() {
+                qmk = found_q;
             }
             if cfg.linux_sysfs_kbd_enabled && sysfs.is_none() {
                 sysfs = LinuxSysfsKeyboardDriver::discover();
             } else if !cfg.linux_sysfs_kbd_enabled {
                 sysfs = None;
             }
-            let lamparrays = detect_hid_lamparray_devices();
             for c in &orgb_clients {
                 let _ = c.try_ensure_connected();
             }
@@ -697,6 +703,17 @@ fn run_platform_hub(hub: Arc<HubHandle>) {
                 })
                 .collect();
 
+            let ss_active = (steelseries.addr.is_some() && steelseries.bound)
+                || (cfg.steelseries_gamesense_enabled && SteelSeriesSink::read_core_props_addr().is_some());
+            let any_active = wooting.is_some()
+                || qmk.is_some()
+                || sysfs.is_some()
+                || orgb_clients.iter().any(|c| c.is_connected())
+                || cfg.razer_chroma_sdk_enabled
+                || ss_active
+                || !cfg.network_targets.is_empty();
+            hub.has_active_sinks.store(any_active, Ordering::Relaxed);
+
             let mut st = hub.state.lock().unwrap();
             st.wooting = wooting.as_ref().map(|d| d.descriptor());
             st.qmk_openrgb = qmk.as_ref().map(|d| d.descriptor());
@@ -706,11 +723,16 @@ fn run_platform_hub(hub: Arc<HubHandle>) {
             st.last_rescan = Instant::now();
         }
 
+        let idle_wait = if hub.has_active_sinks.load(Ordering::Relaxed) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
         let frame_opt = {
             let (lock, cvar) = &hub.frame_slot;
             let mut g = lock.lock().unwrap();
             if g.is_none() {
-                let (ng, _) = cvar.wait_timeout(g, Duration::from_millis(250)).unwrap();
+                let (ng, _) = cvar.wait_timeout(g, idle_wait).unwrap();
                 g = ng;
             }
             g.take()
@@ -816,6 +838,9 @@ pub fn publish_platform_frame(kbd_21x6: &[Color], ambient: &[Color], exhaust: &[
         return;
     }
     ensure_platforms_started();
+    if !HUB.has_active_sinks.load(Ordering::Relaxed) {
+        return;
+    }
     let (lock, cvar) = &HUB.frame_slot;
     if let Ok(mut g) = lock.try_lock() {
         *g = Some(PlatformFrame {

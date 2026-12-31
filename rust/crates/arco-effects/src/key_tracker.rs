@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use arco_hid::{
     consume_controller_button_events, ensure_controller_tracker_started, get_controller_status,
-    read_copilot_ptt_state,
+    is_controller_connected, read_copilot_ptt_state,
 };
 
 #[derive(Debug, Clone)]
@@ -32,6 +32,9 @@ pub struct ReactiveSnapshot {
     pub last_key_time: Option<Instant>,
     pub last_mouse_click: Option<(Instant, f64)>,
     pub keys_per_sec: f64,
+    pub shift_held: bool,
+    pub shift_side: i8,
+    pub caps_lock: bool,
 }
 
 static EVDEV_KEY_MAP: LazyLock<HashMap<u16, (usize, Vec<usize>)>> = LazyLock::new(|| {
@@ -225,6 +228,7 @@ impl KeyTrackerInner {
         self.ripples.retain(|rp| now.duration_since(rp.start).as_secs_f64() < 1.8);
         self.recent_trail.retain(|(_, _, ts, _)| now.duration_since(*ts).as_secs_f64() < 3.5);
         self.recent_times.retain(|t| now.duration_since(*t).as_secs_f64() < 4.0);
+        let (shift_held, shift_side, caps_lock) = crate::modifiers::read_modifier_keys();
         ReactiveSnapshot {
             now,
             last_press: self.last_press,
@@ -238,6 +242,9 @@ impl KeyTrackerInner {
             last_key_time: self.last_key_time,
             last_mouse_click: self.last_mouse_click,
             keys_per_sec: self.recent_times.len() as f64 / 4.0,
+            shift_held,
+            shift_side,
+            caps_lock,
         }
     }
 }
@@ -394,8 +401,9 @@ fn run_platform_key_loop() {
             RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DispatchMessageW, PeekMessageW, RegisterClassW, TranslateMessage,
-            HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+            CreateWindowExW, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+            RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+            QS_ALLINPUT, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
         };
 
         let class_name: Vec<u16> = "ArcoRawInputSink\0".encode_utf16().collect();
@@ -452,7 +460,10 @@ fn run_platform_key_loop() {
         let mut last_stick_pulse = Instant::now();
 
         loop {
+            let ctl_connected = is_controller_connected();
+            let wait_ms = if ctl_connected { 60 } else { 250 };
             unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -483,37 +494,39 @@ fn run_platform_key_loop() {
                 }
             }
 
-            let (ctl_events, next_seq) = consume_controller_button_events(last_ctl_seq);
-            last_ctl_seq = next_seq;
-            if !ctl_events.is_empty() {
-                let mut kt = KEY_TRACKER.lock().unwrap();
-                for ev in ctl_events {
-                    kt.record_controller_press(ev.row, ev.col, ev.hue, true, Instant::now());
-                }
-            }
-
-            if now.duration_since(last_stick_pulse).as_millis() >= 95 {
-                let ctl_st = get_controller_status();
-                let mode = ctl_st.config.influence_mode.as_str();
-                if mode != "off" && mode != "wake_only" {
-                    let l_mag = ctl_st.input.left_stick_x.hypot(ctl_st.input.left_stick_y);
-                    let r_mag = ctl_st.input.right_stick_x.hypot(ctl_st.input.right_stick_y);
+            if ctl_connected {
+                let (ctl_events, next_seq) = consume_controller_button_events(last_ctl_seq);
+                last_ctl_seq = next_seq;
+                if !ctl_events.is_empty() {
                     let mut kt = KEY_TRACKER.lock().unwrap();
-                    if l_mag > 0.35 {
-                        let r = (3.0 - ctl_st.input.left_stick_y * 2.2).clamp(0.0, 5.0);
-                        let c = (4.5 + ctl_st.input.left_stick_x * 4.2).clamp(0.0, 10.0);
-                        kt.record_controller_press(r, c, 0.50, false, now);
-                        last_stick_pulse = now;
+                    for ev in ctl_events {
+                        kt.record_controller_press(ev.row, ev.col, ev.hue, true, Instant::now());
                     }
-                    if r_mag > 0.35 {
-                        let r = (3.0 - ctl_st.input.right_stick_y * 2.2).clamp(0.0, 5.0);
-                        let c = (15.0 + ctl_st.input.right_stick_x * 4.5).clamp(10.0, 20.0);
-                        kt.record_controller_press(r, c, 0.84, false, now);
-                        last_stick_pulse = now;
+                }
+
+                if now.duration_since(last_stick_pulse).as_millis() >= 110 {
+                    last_stick_pulse = now;
+                    let ctl_st = get_controller_status();
+                    let mode = ctl_st.config.influence_mode.as_str();
+                    if mode != "off" && mode != "wake_only" {
+                        let l_mag = ctl_st.input.left_stick_x.hypot(ctl_st.input.left_stick_y);
+                        let r_mag = ctl_st.input.right_stick_x.hypot(ctl_st.input.right_stick_y);
+                        if l_mag > 0.35 || r_mag > 0.35 {
+                            let mut kt = KEY_TRACKER.lock().unwrap();
+                            if l_mag > 0.35 {
+                                let r = (3.0 - ctl_st.input.left_stick_y * 2.2).clamp(0.0, 5.0);
+                                let c = (4.5 + ctl_st.input.left_stick_x * 4.2).clamp(0.0, 10.0);
+                                kt.record_controller_press(r, c, 0.50, false, now);
+                            }
+                            if r_mag > 0.35 {
+                                let r = (3.0 - ctl_st.input.right_stick_y * 2.2).clamp(0.0, 5.0);
+                                let c = (15.0 + ctl_st.input.right_stick_x * 4.5).clamp(10.0, 20.0);
+                                kt.record_controller_press(r, c, 0.84, false, now);
+                            }
+                        }
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
     #[cfg(not(windows))]
@@ -567,6 +580,9 @@ fn run_platform_key_loop() {
                         let ev_type = u16::from_le_bytes([buf[i + 16], buf[i + 17]]);
                         let code = u16::from_le_bytes([buf[i + 18], buf[i + 19]]);
                         let val = i32::from_le_bytes([buf[i + 20], buf[i + 21], buf[i + 22], buf[i + 23]]);
+                        if ev_type == 1 && (code == 42 || code == 54) {
+                            crate::modifiers::set_unix_shift_key(code == 54, val != 0);
+                        }
                         if ev_type == 1 && val == 1 && (272..=276).contains(&code) {
                             KEY_TRACKER.lock().unwrap().record_mouse_click(code, true, Instant::now());
                         } else if ev_type == 1 && (val == 1 || val == 2) {

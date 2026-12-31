@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use arco_core::Color;
 use arco_hid::{Fleet, KEYBOARD_ZONE};
 
+use crate::modifiers::ModifierDriver;
 use crate::themes::{
     blend_palette, smooth_lift_palette, MotionType, ThemeDef, ARGB_ZONES, GPU_ZONE,
     MOBO_ONBOARD_ZONE, RAM_ZONES,
@@ -36,6 +37,7 @@ const ESC_KEY: &[(usize, usize)] = &[(0, 0)];
 const ENTER_KEY: &[(usize, usize)] = &[(3, 13), (3, 14), (3, 15)];
 
 async fn run_tactical(
+    theme_id: &str,
     mut cancel: watch::Receiver<bool>,
     fleet: &Fleet,
     ambient: &[Color],
@@ -43,6 +45,7 @@ async fn run_tactical(
     highlights: &[(&[(usize, usize)], Color)],
 ) {
     let palette = smooth_lift_palette(ambient);
+    let mut mods = ModifierDriver::new(theme_id);
     let mut key_map: [[Option<Color>; 21]; 6] = [[None; 21]; 6];
     for &(coords, col) in highlights {
         for &(r, c) in coords {
@@ -57,21 +60,29 @@ async fn run_tactical(
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015 * speed;
+                mods.step(0.030);
+                t += 0.015 * speed * mods.speed_mult();
+                let active_pal;
+                let pal = if mods.is_active() {
+                    active_pal = mods.transform_palette(&palette);
+                    active_pal.as_slice()
+                } else {
+                    palette.as_slice()
+                };
                 let mut arrays = HashMap::new();
                 for (i, &zi) in RAM_ZONES.iter().enumerate() {
-                    arrays.insert(zi, (0..5).map(|j| blend_palette(&palette, t * 0.85 + i as f64 * 0.35 + j as f64 * 0.12)).collect());
+                    arrays.insert(zi, (0..5).map(|j| blend_palette(pal, t * 0.85 + i as f64 * 0.35 + j as f64 * 0.12)).collect());
                 }
-                arrays.insert(GPU_ZONE, vec![blend_palette(&palette, t * 0.7 + 1.0)]);
-                let mobo = blend_palette(&palette, t * 0.65 + 0.5);
+                arrays.insert(GPU_ZONE, vec![blend_palette(pal, t * 0.7 + 1.0)]);
+                let mobo = blend_palette(pal, t * 0.65 + 0.5);
                 arrays.insert(MOBO_ONBOARD_ZONE, vec![mobo, mobo]);
-                let mc = blend_palette(&palette, t * 0.8 + 1.5);
+                let mc = blend_palette(pal, t * 0.8 + 1.5);
                 arrays.insert(5, vec![mc]);
                 arrays.insert(6, vec![mc]);
-                arrays.insert(7, (0..9).map(|j| blend_palette(&palette, t * 0.9 + j as f64 * 0.12)).collect());
+                arrays.insert(7, (0..9).map(|j| blend_palette(pal, t * 0.9 + j as f64 * 0.12)).collect());
                 for (i, &zi) in ARGB_ZONES.iter().enumerate() {
                     let n = fleet.zones[zi].led_count.max(1);
-                    arrays.insert(zi, (0..n).map(|j| blend_palette(&palette, t * 0.8 + i as f64 * 0.45 + (j as f64 / n as f64) * 1.2)).collect());
+                    arrays.insert(zi, (0..n).map(|j| blend_palette(pal, t * 0.8 + i as f64 * 0.45 + (j as f64 / n as f64) * 1.2)).collect());
                 }
                 let key_pulse = 0.88 + 0.12 * (((t * 1.6).sin() + 1.0) / 2.0);
                 let mut kbuf = vec![Color::BLACK; 126];
@@ -80,11 +91,12 @@ async fn run_tactical(
                         kbuf[row * 21 + col] = if let Some(c) = key_map[row][col] {
                             c.scale(key_pulse)
                         } else {
-                            blend_palette(&palette, t * 0.75 + col as f64 * 0.06 + row as f64 * 0.12).scale(0.45)
+                            blend_palette(pal, t * 0.75 + col as f64 * 0.06 + row as f64 * 0.12).scale(0.45)
                         };
                     }
                 }
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
@@ -102,7 +114,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (SPACEBAR, Color::new(255, 50, 120)), (&[(2, 9), (4, 9), (3, 6), (4, 5), (4, 3), (2, 6)], Color::new(230, 190, 255)),
                 (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.9, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.9, &hl).await;
         }
         "game_beamng_telemetry" => {
             let pal = [Color::new(255, 102, 0), Color::new(0, 210, 255), Color::new(255, 190, 0), Color::new(30, 60, 110)];
@@ -112,7 +124,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (&[(2, 5), (0, 14), (0, 16)], Color::new(0, 255, 100)), (&[(4, 8), (3, 7), (4, 6)], Color::new(255, 230, 0)),
                 (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 1.0, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 1.0, &hl).await;
         }
         "game_zomboid_survival" => {
             let pal = [Color::new(46, 111, 64), Color::new(190, 20, 35), Color::new(230, 150, 20), Color::new(30, 55, 75)];
@@ -122,7 +134,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (&[(2, 9), (3, 7), (4, 9), (3, 8)], Color::new(180, 255, 200)), (&[(2, 2)], Color::new(255, 0, 80)),
                 (MODIFIERS, Color::new(120, 200, 255)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.8, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.8, &hl).await;
         }
         "game_fps_tactical" => {
             let pal = [Color::new(255, 55, 0), Color::new(0, 220, 255), Color::new(255, 180, 0), Color::new(80, 20, 60)];
@@ -131,7 +143,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (&[(2, 4), (2, 5), (3, 5), (2, 2), (3, 6)], Color::new(0, 255, 220)),
                 (SPACEBAR, Color::new(0, 200, 255)), (MODIFIERS, Color::new(255, 130, 0)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 1.0, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 1.0, &hl).await;
         }
         "game_rpg_adventure" => {
             let pal = [Color::new(255, 200, 40), Color::new(0, 130, 255), Color::new(150, 50, 255), Color::new(0, 210, 140)];
@@ -140,7 +152,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (F1_F4, Color::new(0, 255, 140)), (&[(2, 4), (2, 5), (2, 9), (4, 9), (3, 8), (4, 5)], Color::new(220, 150, 255)),
                 (SPACEBAR, Color::new(255, 170, 40)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.85, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.85, &hl).await;
         }
         "game_rts_commander" => {
             let pal = [Color::new(0, 240, 110), Color::new(0, 200, 255), Color::new(255, 180, 0), Color::new(20, 80, 130)];
@@ -149,7 +161,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (&[(3, 2), (3, 3), (3, 7), (4, 7), (2, 11)], Color::new(255, 70, 50)),
                 (F1_F4, Color::new(0, 255, 150)), (MODIFIERS, Color::new(0, 200, 255)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.9, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.9, &hl).await;
         }
         "game_retro_dos" => {
             let pal = [Color::new(51, 255, 51), Color::new(255, 176, 0), Color::new(0, 200, 100), Color::new(35, 110, 45)];
@@ -158,7 +170,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (&[(5, 0), (5, 1), (5, 4)], Color::new(255, 90, 0)), (SPACEBAR, Color::new(255, 215, 0)),
                 (ENTER_KEY, Color::new(255, 190, 0)), (F1_F10, Color::new(0, 255, 160)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.75, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.75, &hl).await;
         }
         "game_win95_classic" => {
             let pal = [Color::new(0, 148, 148), Color::new(0, 68, 170), Color::new(255, 200, 40), Color::new(0, 210, 210)];
@@ -166,7 +178,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (WASD, Color::new(255, 215, 0)), (ARROWS, Color::new(255, 215, 0)),
                 (NUM_ROW_1_5, Color::new(0, 245, 255)), (SPACEBAR, Color::new(0, 255, 180)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.8, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.8, &hl).await;
         }
         "game_arcade_cabinet" => {
             let pal = [Color::new(255, 0, 127), Color::new(0, 240, 255), Color::new(255, 230, 0), Color::new(138, 43, 226)];
@@ -175,7 +187,7 @@ pub async fn run_game_profile_effect(name: &str, cancel: watch::Receiver<bool>, 
                 (&[(4, 3), (4, 4), (4, 5), (3, 2), (3, 3), (3, 4)], Color::new(255, 0, 100)),
                 (&[(1, 1), (1, 5)], Color::new(0, 255, 120)), (SPACEBAR, Color::new(0, 240, 255)), (ESC_KEY, red_esc),
             ];
-            run_tactical(cancel, &fleet, &pal, 0.95, &hl).await;
+            run_tactical(name, cancel, &fleet, &pal, 0.95, &hl).await;
         }
         _ => return false,
     }

@@ -393,82 +393,100 @@ pub fn ensure_exhaust_started(is_owner: bool) {
         }
     }
     if need_spawn {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(1500));
-            let reading = read_thermal();
-            let mut g = EXHAUST.lock().unwrap();
-            let idx = g.ring_idx;
-            g.cpu_ring[idx] = reading.cpu_temp_c;
-            g.gpu_ring[idx] = reading.gpu_temp_c;
-            g.ring_idx = (idx + 1) % 5;
-            if g.ring_count < 5 {
-                g.ring_count += 1;
-            }
-            let n = g.ring_count;
-            g.median_cpu = median_slice(&g.cpu_ring[..n]);
-            g.median_gpu = median_slice(&g.gpu_ring[..n]);
-            g.raw_load = reading.cpu_load_pct;
-        });
-
-        std::thread::spawn(|| {
-            const ALPHA_UP: f64 = 0.10 / 16.0;
-            const ALPHA_DOWN: f64 = 0.10 / 22.0;
-            let mut tick = 0u64;
-            // Sensor values jitter continuously (especially CPU load), so writing on every
-            // 500ms tick was mostly telemetry noise. Hardware-visible state changes
-            // (color/effect/brightness/config) are published promptly; temperature/load
-            // only refreshes via the ~1.5-2s heartbeat.
-            let mut live_state = LiveStatePublisher::new(
-                Duration::from_millis(1500),
-                Duration::from_millis(250),
-            );
-            loop {
-                std::thread::sleep(Duration::from_millis(100));
-                tick += 1;
-                let maybe_pub = {
-                    let mut g = EXHAUST.lock().unwrap();
-                    g.load_cfg_disk(false);
-                    if g.median_cpu > 1.0 {
-                        let d = g.median_cpu - g.cpu_temp;
-                        g.cpu_temp += d * if d >= 0.0 { ALPHA_UP } else { ALPHA_DOWN };
-                    }
-                    if g.median_gpu > 1.0 {
-                        let d = g.median_gpu - g.gpu_temp;
-                        g.gpu_temp += d * if d >= 0.0 { ALPHA_UP } else { ALPHA_DOWN };
-                    }
-                    g.mean_temp = (g.cpu_temp + g.gpu_temp) * 0.5;
-                    g.max_temp = g.cpu_temp.max(g.gpu_temp);
-                    g.cpu_load += (g.raw_load - g.cpu_load) * 0.08;
-                    if g.is_bridge_owner && tick % 5 == 0 {
-                        Some(g.compute_status())
-                    } else {
-                        None
-                    }
+        let _ = std::thread::Builder::new()
+            .name("arco-thermal-poll".to_string())
+            .spawn(|| loop {
+                let thermal_active = {
+                    let g = EXHAUST.lock().unwrap();
+                    let mode = g.cfg.mode.as_str();
+                    mode.starts_with("temp_") || mode == "exhaust_afterburner"
                 };
-                if let Some(st) = maybe_pub {
-                    let mut semantic = st.clone();
-                    semantic.updated_at = None;
-                    semantic.cpu_temp_c = 0.0;
-                    semantic.gpu_temp_c = 0.0;
-                    semantic.mean_temp_c = 0.0;
-                    semantic.max_temp_c = 0.0;
-                    semantic.selected_temp_c = 0.0;
-                    semantic.cpu_load_pct = 0.0;
-                    if let Ok(bytes) = serde_json::to_vec(&semantic) {
-                        let _ = live_state.publish_if_needed(
-                            &exhaust_live_path(),
-                            &bytes,
-                            &st,
-                        );
+                std::thread::sleep(Duration::from_millis(if thermal_active {
+                    12000
+                } else {
+                    20000
+                }));
+                let reading = read_thermal();
+                let mut g = EXHAUST.lock().unwrap();
+                let idx = g.ring_idx;
+                g.cpu_ring[idx] = reading.cpu_temp_c;
+                g.gpu_ring[idx] = reading.gpu_temp_c;
+                g.ring_idx = (idx + 1) % 5;
+                if g.ring_count < 5 {
+                    g.ring_count += 1;
+                }
+                let n = g.ring_count;
+                g.median_cpu = median_slice(&g.cpu_ring[..n]);
+                g.median_gpu = median_slice(&g.gpu_ring[..n]);
+                g.raw_load = reading.cpu_load_pct;
+            });
+
+        let _ = std::thread::Builder::new()
+            .name("arco-exhaust-smooth".to_string())
+            .spawn(|| {
+                const ALPHA_UP: f64 = 0.50 / 16.0;
+                const ALPHA_DOWN: f64 = 0.50 / 22.0;
+                // Sensor values jitter continuously (especially CPU load), so writing on every
+                // 500ms tick was mostly telemetry noise. Hardware-visible state changes
+                // (color/effect/brightness/config) are published promptly; temperature/load
+                // only refreshes via the ~1.5-2s heartbeat.
+                let mut live_state = LiveStatePublisher::new(
+                    Duration::from_millis(1500),
+                    Duration::from_millis(250),
+                );
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let maybe_pub = {
+                        let mut g = EXHAUST.lock().unwrap();
+                        g.load_cfg_disk(false);
+                        if g.median_cpu > 1.0 {
+                            let d = g.median_cpu - g.cpu_temp;
+                            g.cpu_temp += d * if d >= 0.0 { ALPHA_UP } else { ALPHA_DOWN };
+                        }
+                        if g.median_gpu > 1.0 {
+                            let d = g.median_gpu - g.gpu_temp;
+                            g.gpu_temp += d * if d >= 0.0 { ALPHA_UP } else { ALPHA_DOWN };
+                        }
+                        g.mean_temp = (g.cpu_temp + g.gpu_temp) * 0.5;
+                        g.max_temp = g.cpu_temp.max(g.gpu_temp);
+                        g.cpu_load += (g.raw_load - g.cpu_load) * 0.35;
+                        if g.is_bridge_owner {
+                            Some(g.compute_status())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(st) = maybe_pub {
+                        let mut semantic = st.clone();
+                        semantic.updated_at = None;
+                        semantic.cpu_temp_c = 0.0;
+                        semantic.gpu_temp_c = 0.0;
+                        semantic.mean_temp_c = 0.0;
+                        semantic.max_temp_c = 0.0;
+                        semantic.selected_temp_c = 0.0;
+                        semantic.cpu_load_pct = 0.0;
+                        if let Ok(bytes) = serde_json::to_vec(&semantic) {
+                            let _ = live_state.publish_if_needed(
+                                &exhaust_live_path(),
+                                &bytes,
+                                &st,
+                            );
+                        }
                     }
                 }
-            }
-        });
+            });
     }
 }
 
 pub fn get_exhaust_status() -> ExhaustStatus {
     ensure_exhaust_started(false);
+    {
+        let mut g = EXHAUST.lock().unwrap();
+        if g.is_bridge_owner {
+            g.load_cfg_disk(false);
+            return g.compute_status();
+        }
+    }
     if let Ok(raw) = fs::read_to_string(exhaust_live_path()) {
         if let Ok(live) = serde_json::from_str::<ExhaustStatus>(&raw) {
             if let Some(ts) = live.updated_at {

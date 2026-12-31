@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -202,6 +202,7 @@ struct OpenRgbInner {
     stream: Mutex<Option<TcpStream>>,
     last_attempt: Mutex<Option<Instant>>,
     connecting: AtomicBool,
+    consecutive_failures: AtomicU32,
     protocol_version: Mutex<u32>,
     discovered: Mutex<Vec<OpenRgbDeviceMeta>>,
     on_connect: Mutex<Option<Arc<dyn Fn(&mut OpenRgbStream) -> Result<()> + Send + Sync>>>,
@@ -253,6 +254,7 @@ fn connect_once(inner: &OpenRgbInner, timeout: Duration) -> bool {
         let _ = cb(&mut wrapper);
     }
     *inner.stream.lock().unwrap() = Some(tcp);
+    inner.consecutive_failures.store(0, Ordering::Relaxed);
     true
 }
 
@@ -265,6 +267,7 @@ impl OpenRgbClient {
                 stream: Mutex::new(None),
                 last_attempt: Mutex::new(None),
                 connecting: AtomicBool::new(false),
+                consecutive_failures: AtomicU32::new(0),
                 protocol_version: Mutex::new(0),
                 discovered: Mutex::new(Vec::new()),
                 on_connect: Mutex::new(None),
@@ -313,7 +316,9 @@ impl OpenRgbClient {
         {
             let mut last = self.inner.last_attempt.lock().unwrap();
             if let Some(prev) = *last {
-                if prev.elapsed() < Duration::from_secs(5) {
+                let fails = self.inner.consecutive_failures.load(Ordering::Relaxed);
+                let backoff_secs = (5u64 << fails.min(4)).min(60);
+                if prev.elapsed() < Duration::from_secs(backoff_secs) {
                     return false;
                 }
             }
@@ -332,7 +337,10 @@ impl OpenRgbClient {
         if std::thread::Builder::new()
             .name("arco-openrgb-reconnect".to_string())
             .spawn(move || {
-                let _ = connect_once(&inner, Duration::from_millis(180));
+                if !connect_once(&inner, Duration::from_millis(180)) {
+                    let prev = inner.consecutive_failures.load(Ordering::Relaxed);
+                    inner.consecutive_failures.store(prev.saturating_add(1).min(6), Ordering::Relaxed);
+                }
                 inner.connecting.store(false, Ordering::Release);
             })
             .is_err()

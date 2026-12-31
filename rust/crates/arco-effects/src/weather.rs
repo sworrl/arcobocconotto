@@ -8,6 +8,7 @@ use arco_core::Color;
 use arco_hid::{Fleet, KEYBOARD_ZONE};
 use arco_weather::{get_global_weather_data, get_semaphore_pose, CelestialPosition};
 
+use crate::modifiers::ModifierDriver;
 use crate::themes::{blend_palette, ARGB_ZONES, GPU_ZONE, MOBO_ONBOARD_ZONE, RAM_ZONES};
 
 const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
@@ -43,13 +44,13 @@ pub fn temperature_to_color(temp_f: f64) -> Color {
 pub async fn run_weather_effect(name: &str, cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) -> bool {
     match name {
         "weather_live" | "weather_metrics" | "weather_ambient" | "weather_continuous" => {
-            run_weather_metrics_engine(cancel, &fleet).await;
+            run_weather_metrics_engine(name, cancel, &fleet).await;
         }
-        "weather_thunderstorm" => run_weather_thunderstorm(cancel, &fleet).await,
-        "weather_blizzard" => run_weather_blizzard(cancel, &fleet).await,
-        "weather_rain" => run_weather_rain(cancel, &fleet).await,
-        "weather_semaphore" => run_weather_semaphore(cancel, &fleet).await,
-        "weather_aurora_solar" => run_weather_aurora(cancel, &fleet).await,
+        "weather_thunderstorm" => run_weather_thunderstorm(name, cancel, &fleet).await,
+        "weather_blizzard" => run_weather_blizzard(name, cancel, &fleet).await,
+        "weather_rain" => run_weather_rain(name, cancel, &fleet).await,
+        "weather_semaphore" => run_weather_semaphore(name, cancel, &fleet).await,
+        "weather_aurora_solar" => run_weather_aurora(name, cancel, &fleet).await,
         _ => return false,
     }
     true
@@ -64,8 +65,9 @@ const RAINBOW_SPECTRAL: [Color; 7] = [
     Color::new(0, 255, 0), Color::new(0, 200, 255), Color::new(0, 65, 255), Color::new(148, 0, 211),
 ];
 
-async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
-    let mut ticker = tokio::time::interval(Duration::from_millis(25));
+async fn run_weather_metrics_engine(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+    let mut mods = ModifierDriver::new(theme_id);
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
     let mut rng = StdRng::from_entropy();
     let init = get_global_weather_data();
     let mut sm_temp = init.current.temperature_f;
@@ -98,10 +100,11 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.025;
+                mods.step(0.050);
+                t += 0.050 * mods.speed_mult();
                 let wdata = get_global_weather_data();
                 let (raw, cel, opt, sw, sg) = (&wdata.current, &wdata.celestial, &wdata.optics, &wdata.space, &wdata.stormglass);
-                let lr = 0.03;
+                let lr = 0.06;
                 sm_temp += (raw.temperature_f - sm_temp) * lr;
                 sm_hum += (raw.humidity as f64 - sm_hum) * lr;
                 sm_press += (raw.pressure_hpa - sm_press) * lr;
@@ -147,19 +150,19 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                 let has_dist_storm = raw.distant_storm_active || sm_cape > 300.0;
                 if has_dist_storm && !df_active {
                     let interval = Duration::from_secs_f64((14.0 - sm_cape / 150.0).max(4.0));
-                    if last_df_check.elapsed() > interval && rng.r#gen::<f64>() < 0.12 {
+                    if last_df_check.elapsed() > interval && rng.r#gen::<f64>() < 0.24 {
                         df_active = true; df_age = 0.0; df_dur = rng.r#gen::<f64>() * 0.25 + 0.25; last_df_check = Instant::now();
                     }
                 }
                 let df_int = if df_active {
-                    df_age += 0.025;
+                    df_age += 0.050;
                     if df_age >= df_dur { df_active = false; 0.0 } else { (df_age / df_dur * std::f64::consts::PI).sin() }
                 } else { 0.0 };
 
-                if heat_sizzle > 0.40 && humid_r < 0.28 && !dd_active && last_dd_spawn.elapsed() > Duration::from_secs(18) && rng.r#gen::<f64>() < 0.06 {
+                if heat_sizzle > 0.40 && humid_r < 0.28 && !dd_active && last_dd_spawn.elapsed() > Duration::from_secs(18) && rng.r#gen::<f64>() < 0.12 {
                     dd_active = true; dd_x = 0.0; dd_speed = rng.r#gen::<f64>() * 0.12 + 0.08; last_dd_spawn = Instant::now();
                 }
-                if dd_active { dd_x += dd_speed; if dd_x > 22.0 { dd_active = false; } }
+                if dd_active { dd_x += dd_speed * 2.0; if dd_x > 22.0 { dd_active = false; } }
 
                 let word = match raw.condition_cat.as_str() { "storm" => "STORM", "rain" => "RAIN", _ if raw.wind_speed_mph >= 34.0 => "GALE", _ => "FAIR" };
                 if last_pose_change.elapsed() > Duration::from_millis(2200) {
@@ -167,8 +170,8 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                     last_pose_change = Instant::now();
                 }
                 let pose = get_semaphore_pose(word.as_bytes()[sig_idx] as char);
-                _sig_l += (pose.left_angle - _sig_l) * 0.15;
-                _sig_r += (pose.right_angle - _sig_r) * 0.15;
+                _sig_l += (pose.left_angle - _sig_l) * 0.28;
+                _sig_r += (pose.right_angle - _sig_r) * 0.28;
 
                 let mut arrays = HashMap::new();
                 let sg_col = Color::from_hex(&sg.color_hex, Color::new(0, 240, 255));
@@ -217,8 +220,8 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                 };
                 arrays.insert(GPU_ZONE, vec![gpu_col.scale(gpu_breathe * ambient_lum)]);
 
-                if raw.condition_cat == "storm" && !lightning_active && rng.r#gen::<f64>() < 0.015 {
-                    lightning_active = true; lightning_dur = rng.gen_range(2..6);
+                if raw.condition_cat == "storm" && !lightning_active && rng.r#gen::<f64>() < 0.030 {
+                    lightning_active = true; lightning_dur = rng.gen_range(1..4);
                 }
                 let cel_az_rad = (if cel.is_sun_up { cel.sun_azimuth_deg } else { cel.moon_azimuth_deg }) * DEG2RAD;
                 let alert_col = Color::new(255, 0, 50);
@@ -284,7 +287,7 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                     let mut next_p = Vec::with_capacity(particles.len());
                     for mut p in particles.drain(..) {
                         if p.is_splash {
-                            p.splash_age += 0.04;
+                            p.splash_age += 0.08;
                             if p.splash_age < 0.45 {
                                 let cx = p.x as usize;
                                 if cx < 21 { kbuf[5 * 21 + cx] = kbuf[5 * 21 + cx].blend(Color::new(220, 245, 255), 1.0 - p.splash_age / 0.45); }
@@ -293,7 +296,7 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                                 next_p.push(p);
                             }
                         } else {
-                            p.y += p.speed;
+                            p.y += p.speed * 2.0;
                             if p.y >= 5.0 { p.is_splash = true; p.splash_age = 0.0; }
                             else { kbuf[(p.y as usize) * 21 + (p.x as usize) % 21] = p.col; }
                             next_p.push(p);
@@ -353,7 +356,7 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                     }
                     if !cel.is_sun_up && cloud_r < 0.65 {
                         for st in stars.iter_mut() {
-                            st.phase += 0.008 * st.speed;
+                            st.phase += 0.016 * st.speed;
                             let tw = ((st.phase.sin() + 1.0) / 2.0).powf(2.5);
                             if tw > 0.25 {
                                 kbuf[st.idx] = kbuf[st.idx].blend(st.col, ((tw - 0.25) / 0.75) * 0.75);
@@ -363,6 +366,7 @@ async fn run_weather_metrics_engine(mut cancel: watch::Receiver<bool>, fleet: &F
                 }
                 render_celestial_orb(&mut kbuf, cel, cloud_r, t);
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 if lightning_active { fleet.set_zone_led_arrays_instant(&arrays); } else { fleet.set_zone_led_arrays(&arrays); }
             }
         }
@@ -416,7 +420,8 @@ fn render_celestial_orb(kbuf: &mut [Color], cel: &CelestialPosition, cloud_r: f6
     }
 }
 
-async fn run_weather_thunderstorm(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+async fn run_weather_thunderstorm(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+    let mut mods = ModifierDriver::new(theme_id);
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
     let mut rng = StdRng::from_entropy();
     let (mut t, mut flash_dur, mut flash_zone) = (0.0f64, 0i32, 0usize);
@@ -425,7 +430,8 @@ async fn run_weather_thunderstorm(mut cancel: watch::Receiver<bool>, fleet: &Fle
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.02;
+                mods.step(0.020);
+                t += 0.02 * mods.speed_mult();
                 if flash_dur <= 0 && rng.r#gen::<f64>() < 0.025 {
                     flash_dur = rng.gen_range(3..8);
                     flash_zone = rng.gen_range(0..fleet.zones.len());
@@ -453,13 +459,15 @@ async fn run_weather_thunderstorm(mut cancel: watch::Receiver<bool>, fleet: &Fle
                     }
                 }
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 if flashing { fleet.set_zone_led_arrays_instant(&arrays); } else { fleet.set_zone_led_arrays(&arrays); }
             }
         }
     }
 }
 
-async fn run_weather_blizzard(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+async fn run_weather_blizzard(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+    let mut mods = ModifierDriver::new(theme_id);
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let (c_ice, c_white, c_deep) = (Color::new(0, 240, 255), Color::new(235, 250, 255), Color::new(15, 55, 110));
     let mut t = 0.0f64;
@@ -467,21 +475,24 @@ async fn run_weather_blizzard(mut cancel: watch::Receiver<bool>, fleet: &Fleet) 
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.02;
-                let arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
+                mods.step(0.030);
+                t += 0.02 * mods.speed_mult();
+                let mut arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
                     (zi, (0..z.led_count).map(|j| {
                         let gale = (t * 0.85 + (zi * 5 + j) as f64 * 0.22).sin() * (t * 0.55 + j as f64 * 0.12).cos();
                         let w = (gale + 1.0) / 2.0;
                         if w > 0.72 { c_ice.blend(c_white, (w - 0.72) / 0.28) } else { c_deep.blend(c_ice, w / 0.72) }
                     }).collect())
                 }).collect();
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_weather_rain(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+async fn run_weather_rain(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+    let mut mods = ModifierDriver::new(theme_id);
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let (c_rain, c_splash, c_dark) = (Color::new(0, 136, 255), Color::new(120, 235, 255), Color::new(10, 35, 85));
     let mut t = 0.0f64;
@@ -489,7 +500,8 @@ async fn run_weather_rain(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.022;
+                mods.step(0.030);
+                t += 0.022 * mods.speed_mult();
                 let mut arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
                     (zi, (0..z.led_count).map(|j| {
                         let w = ((t * 1.1 - j as f64 * 0.30 + zi as f64 * 0.4).sin() + 1.0) / 2.0;
@@ -531,13 +543,15 @@ async fn run_weather_rain(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
                     }
                 }
                 arrays.insert(KEYBOARD_ZONE, kbuf);
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_weather_semaphore(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+async fn run_weather_semaphore(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+    let mut mods = ModifierDriver::new(theme_id);
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let pal = [Color::new(255, 30, 30), Color::new(245, 250, 255), Color::new(0, 110, 255), Color::new(255, 214, 0)];
     let mut t = 0.0f64;
@@ -545,17 +559,20 @@ async fn run_weather_semaphore(mut cancel: watch::Receiver<bool>, fleet: &Fleet)
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.015;
-                let arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
+                mods.step(0.030);
+                t += 0.015 * mods.speed_mult();
+                let mut arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
                     (zi, (0..z.led_count).map(|j| blend_palette(&pal, t * 0.4 + zi as f64 * 0.35 + j as f64 * 0.12)).collect())
                 }).collect();
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }
     }
 }
 
-async fn run_weather_aurora(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+async fn run_weather_aurora(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
+    let mut mods = ModifierDriver::new(theme_id);
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
     let pal = [Color::new(0, 255, 128), Color::new(0, 240, 255), Color::new(180, 0, 255), Color::new(255, 0, 85), Color::new(0, 17, 40)];
     let mut t = 0.0f64;
@@ -563,8 +580,9 @@ async fn run_weather_aurora(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
-                t += 0.03;
-                let arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
+                mods.step(0.030);
+                t += 0.03 * mods.speed_mult();
+                let mut arrays: HashMap<usize, Vec<Color>> = fleet.zones.iter().enumerate().map(|(zi, z)| {
                     (zi, (0..z.led_count).map(|j| {
                         let c1 = (t * 0.15 + zi as f64 * 0.4 + j as f64 * 0.08).sin();
                         let c2 = (t * 0.10 - zi as f64 * 0.25 + j as f64 * 0.04).cos();
@@ -572,6 +590,7 @@ async fn run_weather_aurora(mut cancel: watch::Receiver<bool>, fleet: &Fleet) {
                         blend_palette(&pal, t * 0.06 + val * pal.len() as f64)
                     }).collect())
                 }).collect();
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays(&arrays);
             }
         }

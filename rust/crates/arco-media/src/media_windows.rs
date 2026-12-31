@@ -34,7 +34,7 @@ mod imp {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     };
 
     fn await_op<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> windows::core::Result<T> {
@@ -115,6 +115,9 @@ mod imp {
     }
 
     unsafe extern "system" fn enum_spotify_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
         let st = unsafe { &mut *(lparam.0 as *mut EnumState) };
         let mut wbuf = [0u16; 512];
         let len = unsafe { GetWindowTextW(hwnd, &mut wbuf) };
@@ -122,6 +125,9 @@ mod imp {
             return BOOL(1);
         }
         let title = String::from_utf16_lossy(&wbuf[..len as usize]);
+        if !(title.contains(" - ") || title == "Spotify" || title.starts_with("Spotify ")) {
+            return BOOL(1);
+        }
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
         if pid == 0 {
@@ -180,47 +186,57 @@ mod imp {
             let stop_g = Arc::clone(&stop);
             let on_g = Arc::clone(&on_update);
             let lg = Arc::clone(&last_gsmtc);
-            std::thread::spawn(move || {
-                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let mut mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
-                let mut last_sig = String::new();
-                let mut last_emit = Instant::now() - Duration::from_secs(10);
+            let _ = std::thread::Builder::new()
+                .name("arco-media-gsmtc".to_string())
+                .spawn(move || {
+                    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                    let mut mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+                    let mut last_sig = String::new();
+                    let mut last_emit = Instant::now() - Duration::from_secs(10);
+                    let mut playing = false;
 
-                while !stop_g.load(Ordering::Relaxed) {
-                    if mgr.is_none() {
-                        mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                            .ok()
-                            .and_then(|op| await_op(op).ok());
-                    }
-                    if let Some(ref m) = mgr {
-                        let polled = poll_gsmtc_session(m);
-                        *lg.lock().unwrap() = (polled.clone(), Instant::now());
-                        if let Some(obs) = polled {
-                            let sig = format!("{}|{}|{}|{}|{}", obs.app, obs.is_open, obs.is_playing, obs.title, obs.artist);
-                            if sig != last_sig || (obs.is_playing && last_emit.elapsed() >= Duration::from_millis(1500)) || last_emit.elapsed() >= Duration::from_secs(5) {
-                                last_sig = sig;
-                                last_emit = Instant::now();
-                                on_g(obs);
-                            }
-                        } else if last_sig != "NONE" || last_emit.elapsed() >= Duration::from_secs(5) {
-                            last_sig = "NONE".to_string();
-                            last_emit = Instant::now();
-                            on_g(ObservedMedia { source: "windows_gsmtc", ..Default::default() });
+                    while !stop_g.load(Ordering::Relaxed) {
+                        if mgr.is_none() {
+                            mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                                .ok()
+                                .and_then(|op| await_op(op).ok());
                         }
+                        if let Some(ref m) = mgr {
+                            let polled = poll_gsmtc_session(m);
+                            *lg.lock().unwrap() = (polled.clone(), Instant::now());
+                            if let Some(obs) = polled {
+                                playing = obs.is_playing;
+                                let sig = format!("{}|{}|{}|{}|{}", obs.app, obs.is_open, obs.is_playing, obs.title, obs.artist);
+                                if sig != last_sig || (obs.is_playing && last_emit.elapsed() >= Duration::from_millis(1500)) || last_emit.elapsed() >= Duration::from_secs(5) {
+                                    last_sig = sig;
+                                    last_emit = Instant::now();
+                                    on_g(obs);
+                                }
+                            } else {
+                                playing = false;
+                                if last_sig != "NONE" || last_emit.elapsed() >= Duration::from_secs(5) {
+                                    last_sig = "NONE".to_string();
+                                    last_emit = Instant::now();
+                                    on_g(ObservedMedia { source: "windows_gsmtc", ..Default::default() });
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(if playing { 450 } else { 1500 }));
                     }
-                    std::thread::sleep(Duration::from_millis(450));
-                }
-                if hr.is_ok() {
-                    unsafe { CoUninitialize(); }
-                }
-            });
+                    if hr.is_ok() {
+                        unsafe { CoUninitialize(); }
+                    }
+                });
         }
 
-        // 2. Fast Spotify.exe EnumWindows title fallback (~400ms skip detection)
-        std::thread::spawn(move || {
+        // 2. Fast Spotify.exe EnumWindows title fallback (~500ms skip detection when active, 2s idle)
+        let _ = std::thread::Builder::new()
+            .name("arco-media-spotify".to_string())
+            .spawn(move || {
             let mut prev_title = String::new();
+            let mut spotify_seen = false;
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(450));
+                std::thread::sleep(Duration::from_millis(if spotify_seen { 500 } else { 2000 }));
                 let (open, title_str) = probe_spotify_window_title();
                 let (g_fresh, g_playing) = {
                     let g = last_gsmtc.lock().unwrap();
@@ -229,6 +245,7 @@ mod imp {
                     let playing = g.0.as_ref().map(|m| m.is_playing).unwrap_or(false);
                     (fresh, playing)
                 };
+                spotify_seen = open || g_fresh;
                 if g_fresh {
                     if open && title_str != prev_title {
                         prev_title = title_str.clone();

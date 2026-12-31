@@ -201,8 +201,52 @@ fn discover_redragon_k762(paths: &[String]) -> Option<RedragonDevice> {
     None
 }
 
+#[cfg(windows)]
+fn find_fnkey_pid() -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return None;
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let exe = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                if exe.eq_ignore_ascii_case("fnkey.exe") {
+                    found = Some(pe.th32ProcessID);
+                    break;
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn find_fnkey_pid() -> Option<u32> {
+    None
+}
+
 /// Manages direct HID control of Clevo/ITE 829x per-key matrix (048d:8910) or standalone
-/// Redragon K762 PRO (258a:019d/0150/0040) with adaptive USB pacing & 2.5s self-heal.
+/// Redragon K762 PRO (258a:019d/0150/0040) with adaptive USB pacing & self-heal.
 pub struct KeyboardHidDevice {
     handle: HidHandle,
     kind: KeyboardBackendKind,
@@ -214,6 +258,8 @@ pub struct KeyboardHidDevice {
     last_bright_write: Instant,
     last_full_refresh: Instant,
     last_tick: Instant,
+    last_fnkey_pid: Option<u32>,
+    last_fnkey_check: Instant,
     was_blackout: bool,
     initialized: bool,
 }
@@ -221,36 +267,49 @@ pub struct KeyboardHidDevice {
 impl KeyboardHidDevice {
     pub fn discover() -> Option<Self> {
         // 1. Prefer Clevo ITE 048d:8910 per-key keyboard (Redragon companion runs on its own thread)
-        let ite_paths = enumerate_hid_paths_filtered(VENDOR_ID_ITE, Some(PRODUCT_ID_ITE_8910));
+        let mut ite_paths = enumerate_hid_paths_filtered(VENDOR_ID_ITE, Some(PRODUCT_ID_ITE_8910));
+        // Prefer collection 0x00CC (per-key keyboard interface) before probing other collections.
+        ite_paths.sort_by_key(|p| !p.to_ascii_lowercase().contains("col02"));
+        let mut preferred_handles: Vec<HidHandle> = Vec::new();
+        let mut fallback_handles: Vec<HidHandle> = Vec::new();
         for path in &ite_paths {
-            if let Ok(mut h) = open_hid_feature_device(path) {
+            if let Ok(h) = open_hid_feature_device(path) {
                 if h.info.vendor_id == VENDOR_ID_ITE
                     && h.info.product_id == PRODUCT_ID_ITE_8910
                     && (h.info.feature_len >= 6 || cfg!(unix))
                 {
-                    if h.info.feature_len < 6 {
-                        h.info.feature_len = 6;
-                    }
-                    let probe = [ITE_REPORT_ID_8910, ITE_CMD_BRIGHTNESS, ITE_BRIGHTNESS_MAX, 0, 0, 0];
-                    if h.set_feature(&probe).is_ok() {
-                        let mut dev = Self {
-                            handle: h,
-                            kind: KeyboardBackendKind::Ite8910,
-                            report_id: ITE_REPORT_ID_8910,
-                            redragon_primary: None,
-                            last_frame: Vec::new(),
-                            last_sent_count: 120,
-                            last_write: Instant::now() - Duration::from_secs(1),
-                            last_bright_write: Instant::now() - Duration::from_secs(10),
-                            last_full_refresh: Instant::now() - Duration::from_secs(10),
-                            last_tick: Instant::now(),
-                            was_blackout: false,
-                            initialized: false,
-                        };
-                        let _ = dev.init_ite_mode();
-                        return Some(dev);
+                    if h.info.usage == 0x00CC {
+                        preferred_handles.push(h);
+                    } else {
+                        fallback_handles.push(h);
                     }
                 }
+            }
+        }
+        for mut h in preferred_handles.into_iter().chain(fallback_handles.into_iter()) {
+            if h.info.feature_len < 6 {
+                h.info.feature_len = 6;
+            }
+            let probe = [ITE_REPORT_ID_8910, ITE_CMD_BRIGHTNESS, ITE_BRIGHTNESS_MAX, 0, 0, 0];
+            if h.set_feature(&probe).is_ok() {
+                let mut dev = Self {
+                    handle: h,
+                    kind: KeyboardBackendKind::Ite8910,
+                    report_id: ITE_REPORT_ID_8910,
+                    redragon_primary: None,
+                    last_frame: Vec::new(),
+                    last_sent_count: 120,
+                    last_write: Instant::now() - Duration::from_secs(1),
+                    last_bright_write: Instant::now() - Duration::from_secs(10),
+                    last_full_refresh: Instant::now() - Duration::from_secs(10),
+                    last_tick: Instant::now(),
+                    last_fnkey_pid: find_fnkey_pid(),
+                    last_fnkey_check: Instant::now(),
+                    was_blackout: false,
+                    initialized: false,
+                };
+                let _ = dev.init_ite_mode();
+                return Some(dev);
             }
         }
 
@@ -270,6 +329,8 @@ impl KeyboardHidDevice {
                 last_bright_write: Instant::now(),
                 last_full_refresh: Instant::now(),
                 last_tick: Instant::now(),
+                last_fnkey_pid: None,
+                last_fnkey_check: Instant::now(),
                 was_blackout: false,
                 initialized: true,
             });
@@ -305,12 +366,12 @@ impl KeyboardHidDevice {
 
         match self.kind {
             KeyboardBackendKind::Ite8910 => {
-                // Adaptive pacing based on previous USB packet count (18ms sparse .. 32ms full matrix)
+                // Adaptive pacing based on previous USB packet count (22ms sparse .. 44ms full matrix)
                 let min_interval = if force {
                     Duration::ZERO
                 } else {
-                    Duration::from_micros((self.last_sent_count as u64).saturating_mul(240))
-                        .clamp(Duration::from_millis(18), Duration::from_millis(32))
+                    Duration::from_micros((self.last_sent_count as u64).saturating_mul(320))
+                        .clamp(Duration::from_millis(22), Duration::from_millis(44))
                 };
                 if self.last_write.elapsed() < min_interval {
                     std::thread::sleep(min_interval - self.last_write.elapsed());
@@ -324,12 +385,25 @@ impl KeyboardHidDevice {
                 let woke_from_blackout = self.was_blackout && !all_black;
                 self.was_blackout = all_black;
 
+                // Reclaim direct per-key mode if Clevo FnKey.exe started or restarted after us.
+                if self.last_fnkey_check.elapsed() >= Duration::from_secs(30) {
+                    self.last_fnkey_check = Instant::now();
+                    let cur_fn = find_fnkey_pid();
+                    if cur_fn.is_some() && cur_fn != self.last_fnkey_pid {
+                        self.last_fnkey_pid = cur_fn;
+                        self.initialized = false;
+                        std::thread::sleep(Duration::from_millis(400));
+                    } else if cur_fn.is_none() && self.last_fnkey_pid.is_some() {
+                        self.last_fnkey_pid = None;
+                    }
+                }
+
                 if !self.initialized || woke_from_blackout || os_wake {
                     self.init_ite_mode()?;
                 }
 
-                // Periodic self-healing brightness (every 1s) & full 120-key refresh (every 2.5s)
-                if !all_black && (bright_changing || self.last_bright_write.elapsed() >= Duration::from_secs(1)) {
+                // Periodic self-healing brightness (every 20s) & full 120-key refresh (every 30s)
+                if !all_black && (bright_changing || self.last_bright_write.elapsed() >= Duration::from_secs(20)) {
                     let bright = [ITE_REPORT_ID_8910, ITE_CMD_BRIGHTNESS, ITE_BRIGHTNESS_MAX, 0x02, 0, 0];
                     if let Err(e) = self.handle.set_feature(&bright) {
                         self.initialized = false;
@@ -342,7 +416,7 @@ impl KeyboardHidDevice {
                 let periodic_refresh = force
                     || bright_changing
                     || self.last_frame.len() != NUM_LEDS
-                    || (!all_black && self.last_full_refresh.elapsed() >= Duration::from_millis(2500));
+                    || (!all_black && self.last_full_refresh.elapsed() >= Duration::from_secs(30));
 
                 let mut next_frame = if self.last_frame.len() == NUM_LEDS {
                     self.last_frame.clone()
@@ -364,9 +438,9 @@ impl KeyboardHidDevice {
                             let is_endpoint = (c.r == 0 && c.g == 0 && c.b == 0) || (c.r == 255 && c.g == 255 && c.b == 255);
                             if !is_caps
                                 && !is_endpoint
-                                && old.r.abs_diff(c.r) <= 2
-                                && old.g.abs_diff(c.g) <= 2
-                                && old.b.abs_diff(c.b) <= 2
+                                && old.r.abs_diff(c.r) <= 4
+                                && old.g.abs_diff(c.g) <= 4
+                                && old.b.abs_diff(c.b) <= 4
                             {
                                 continue;
                             }
@@ -382,9 +456,7 @@ impl KeyboardHidDevice {
                         next_frame[idx] = c;
                         sent_count += 1;
                         if is_caps {
-                            std::thread::sleep(Duration::from_micros(250));
-                        } else if sent_count % 4 == 0 {
-                            std::thread::sleep(Duration::from_micros(120));
+                            std::thread::sleep(Duration::from_micros(200));
                         }
                     }
                 }
@@ -434,20 +506,29 @@ pub struct LightBar8911Device {
 
 impl LightBar8911Device {
     pub fn discover() -> Option<Self> {
+        let mut preferred: Vec<HidHandle> = Vec::new();
+        let mut fallback: Vec<HidHandle> = Vec::new();
         for path in enumerate_hid_paths_filtered(VENDOR_ID_ITE, Some(PRODUCT_ID_ITE_8911)) {
-            if let Ok(mut h) = open_hid_feature_device(&path) {
+            if let Ok(h) = open_hid_feature_device(&path) {
                 if h.info.vendor_id == VENDOR_ID_ITE
                     && h.info.product_id == PRODUCT_ID_ITE_8911
                     && (h.info.feature_len >= 4 || cfg!(unix))
                 {
-                    if h.info.feature_len < 17 {
-                        h.info.feature_len = 17;
-                    }
-                    let probe = [ITE_REPORT_ID_8911, ITE_CMD_LIGHTBAR, 0x01, 0x03];
-                    if h.set_feature(&probe).is_ok() {
-                        return Some(Self { handle: h });
+                    if h.info.usage == 0x00CD {
+                        preferred.push(h);
+                    } else {
+                        fallback.push(h);
                     }
                 }
+            }
+        }
+        for mut h in preferred.into_iter().chain(fallback.into_iter()) {
+            if h.info.feature_len < 17 {
+                h.info.feature_len = 17;
+            }
+            let probe = [ITE_REPORT_ID_8911, ITE_CMD_LIGHTBAR, 0x01, 0x03];
+            if h.set_feature(&probe).is_ok() {
+                return Some(Self { handle: h });
             }
         }
         None

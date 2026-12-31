@@ -806,6 +806,7 @@
       </div>
       <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
         <button id="musicAutoBtn" class="btn-tray" onclick="toggleMusicAuto()">Auto-Music: ON</button>
+        <button id="musicAdoptBtn" class="btn-tray" onclick="toggleMusicAdoptUnderlying()">Adopt Theme: ON</button>
         <button id="musicAutoGainBtn" class="btn-tray" onclick="toggleMusicAutoGain()">Auto-Gain: ON</button>
         <button class="btn-tray" onclick="startSelectedMusicVisualizer()">Launch Visualizer</button>
       </div>
@@ -918,15 +919,56 @@
         <div style="display:flex; gap:0.45rem; align-items:center;">
           <select id="musicBlendThemeSelect" class="game-select" onchange="updateMusicSettings({blend_theme: this.value})" title="Optional theme palette blended with live album art">
             <option value="">None (Album Art Only)</option>
+            <option value="underlying">Auto: Underlying Active Theme</option>
           </select>
           <input id="musicBlendMixSlider" type="range" min="0" max="100" step="5" value="35" style="width:74px; accent-color: var(--accent-purple); cursor: pointer;" oninput="onMusicBlendPreview()" onchange="pushMusicBlendMix()">
           <span id="musicBlendMixLabel" class="game-platform" style="min-width:34px; text-align:right;">35%</span>
+        </div>
+        <div style="display:flex; gap:0.45rem; align-items:center;">
+          <span style="font-size:0.68rem;color:var(--text-muted);min-width:86px;">Underlying Mix</span>
+          <input id="musicUnderlyingMixSlider" type="range" min="0" max="100" step="5" value="72" style="flex:1; accent-color: var(--accent-cyan); cursor: pointer;" oninput="onMusicUnderlyingMixPreview()" onchange="pushMusicUnderlyingMix()">
+          <span id="musicUnderlyingMixLabel" class="game-platform" style="min-width:34px; text-align:right;">72%</span>
         </div>
         <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap; margin-top:0.15rem;">
           <input id="musicExtraColorPicker" type="color" value="#00F0FF" style="width:26px;height:24px;padding:0;border:1px solid var(--border-color);border-radius:4px;background:transparent;cursor:pointer;" title="Pick a custom color to weave into album art">
           <button class="btn-mini" onclick="addMusicExtraColor()">+ Add</button>
           <button class="btn-mini" onclick="clearMusicExtraColors()">Clear</button>
           <div id="musicExtraColorChips" style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;"></div>
+        </div>
+      </div>
+
+      <div class="game-row">
+        <div class="game-row-top">
+          <div class="game-title">Game + Music Fusion</div>
+          <span id="musicGameFusionReadout" class="game-platform">FULL</span>
+        </div>
+        <div style="display:flex; gap:0.4rem;">
+          <select id="musicGameFusionSelect" class="game-select" onchange="updateMusicSettings({game_music_fusion: this.value})" title="How live music layers onto active game themes">
+            <option value="full">Full (Spectrum + Beats + Peripherals)</option>
+            <option value="spectrum_overlay">Spectrum Underlay + Game HUD</option>
+            <option value="beat_mechanics">Beat-Driven Game Mechanics</option>
+            <option value="zone_split">Zone Split (Game KBD / Music Rig)</option>
+            <option value="off">Off (Separate Modes)</option>
+          </select>
+          <select id="musicGameTriggerSelect" class="game-select" style="width:128px;" onchange="updateMusicSettings({game_music_trigger: this.value})" title="React to all game+music audio or only while Spotify/media plays">
+            <option value="any_audio">Any Audio</option>
+            <option value="media_only">Media Only</option>
+          </select>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.4rem;">
+          <span style="font-size:0.68rem;color:var(--text-muted);min-width:52px;">Spectrum</span>
+          <input id="musicFusionSpecSlider" type="range" min="0" max="100" step="4" value="52" style="flex:1;accent-color:var(--accent-cyan);cursor:pointer;" oninput="onMusicFusionPreview()" onchange="pushMusicFusionMix()">
+          <span id="musicFusionSpecLabel" class="game-platform" style="min-width:34px;text-align:right;">52%</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.4rem;">
+          <span style="font-size:0.68rem;color:var(--text-muted);min-width:52px;">Beats</span>
+          <input id="musicFusionBeatSlider" type="range" min="0" max="100" step="5" value="70" style="flex:1;accent-color:var(--accent-purple);cursor:pointer;" oninput="onMusicFusionPreview()" onchange="pushMusicFusionMix()">
+          <span id="musicFusionBeatLabel" class="game-platform" style="min-width:34px;text-align:right;">70%</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.4rem;">
+          <span style="font-size:0.68rem;color:var(--text-muted);min-width:52px;">Art Mix</span>
+          <input id="musicFusionPalSlider" type="range" min="0" max="100" step="5" value="35" style="flex:1;accent-color:var(--success);cursor:pointer;" oninput="onMusicFusionPreview()" onchange="pushMusicFusionMix()">
+          <span id="musicFusionPalLabel" class="game-platform" style="min-width:34px;text-align:right;">35%</span>
         </div>
       </div>
     </div>
@@ -1000,6 +1042,7 @@
       <div class="game-panel-title">
         <span>Per-Game, App &amp; Emulator Bespoke Themes</span>
         <span id="activeGameBadge" class="game-badge">Idle - Monitoring Games, ES-DE/RetroArch &amp; Foreground Apps</span>
+        <span id="gameFusionBadge" class="game-badge">Fusion: FULL</span>
         <span id="ctxStatsBadge" class="game-badge">Loading library...</span>
       </div>
       <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
@@ -1078,6 +1121,7 @@ let ctxActiveTab = 'all';
 let romSystemsData = [];
 let romSearchTimer = null;
 let musicAutoEnabled = true;
+let musicAdoptEnabled = true;
 let musicAutoGainEnabled = true;
 let musicAutoExpandEnabled = true;
 let lastSpectrumColors = [];
@@ -2077,7 +2121,7 @@ async function loadEffects() {
 
 function populateMusicBlendThemes() {
   const sel = document.getElementById('musicBlendThemeSelect');
-  if (!sel || sel.options.length > 1 || !Array.isArray(allThemesData) || allThemesData.length === 0) return;
+  if (!sel || sel.options.length > 2 || !Array.isArray(allThemesData) || allThemesData.length === 0) return;
   const curVal = sel.dataset.pendingValue !== undefined ? sel.dataset.pendingValue : sel.value;
   const sorted = [...allThemesData].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
   for (const th of sorted) {
@@ -2162,6 +2206,22 @@ function renderMusicUI(m) {
     autoBtn.textContent = 'Auto-Music: ' + (musicAutoEnabled ? 'ON' : 'OFF');
   }
 
+  musicAdoptEnabled = cfg.auto_adopt_underlying_theme !== false;
+  const adoptedTheme = String(m.auto_music_underlying_theme || '');
+  const adoptBtn = document.getElementById('musicAdoptBtn');
+  if (adoptBtn) {
+    if (musicAdoptEnabled && adoptedTheme) {
+      adoptBtn.textContent = `Adopt: ${adoptedTheme}`;
+    } else {
+      adoptBtn.textContent = 'Adopt Theme: ' + (musicAdoptEnabled ? 'ON' : 'OFF');
+    }
+  }
+  const uMixEl = document.getElementById('musicUnderlyingMixSlider');
+  if (uMixEl && document.activeElement !== uMixEl && typeof cfg.underlying_theme_mix === 'number') {
+    uMixEl.value = String(Math.round(cfg.underlying_theme_mix * 100));
+  }
+  onMusicUnderlyingMixPreview();
+
   musicAutoGainEnabled = cfg.auto_gain !== false;
   const autoGainBtn = document.getElementById('musicAutoGainBtn');
   if (autoGainBtn) {
@@ -2200,6 +2260,37 @@ function renderMusicUI(m) {
     blendMixEl.value = String(Math.round(cfg.blend_theme_mix * 100));
   }
   onMusicBlendPreview();
+
+  const fusionMode = (cfg.game_music_fusion || 'full').toLowerCase();
+  const fusionSel = document.getElementById('musicGameFusionSelect');
+  if (fusionSel && document.activeElement !== fusionSel) {
+    fusionSel.value = fusionMode;
+  }
+  const fTrigSel = document.getElementById('musicGameTriggerSelect');
+  if (fTrigSel && document.activeElement !== fTrigSel && cfg.game_music_trigger) {
+    fTrigSel.value = cfg.game_music_trigger;
+  }
+  const fSpecEl = document.getElementById('musicFusionSpecSlider');
+  if (fSpecEl && document.activeElement !== fSpecEl && typeof cfg.game_music_spectrum_mix === 'number') {
+    fSpecEl.value = String(Math.round(cfg.game_music_spectrum_mix * 100));
+  }
+  const fBeatEl = document.getElementById('musicFusionBeatSlider');
+  if (fBeatEl && document.activeElement !== fBeatEl && typeof cfg.game_music_beat_mix === 'number') {
+    fBeatEl.value = String(Math.round(cfg.game_music_beat_mix * 100));
+  }
+  const fPalEl = document.getElementById('musicFusionPalSlider');
+  if (fPalEl && document.activeElement !== fPalEl && typeof cfg.game_music_palette_mix === 'number') {
+    fPalEl.value = String(Math.round(cfg.game_music_palette_mix * 100));
+  }
+  onMusicFusionPreview();
+  const fusionLabelText = fusionMode.replace(/_/g, ' ').toUpperCase();
+  const fReadout = document.getElementById('musicGameFusionReadout');
+  if (fReadout) fReadout.textContent = fusionLabelText;
+  const fGameBadge = document.getElementById('gameFusionBadge');
+  if (fGameBadge) {
+    fGameBadge.textContent = `Fusion: ${fusionLabelText}`;
+    fGameBadge.className = 'game-badge' + (fusionMode !== 'off' ? ' playing' : '');
+  }
 
   const extraColors = Array.isArray(cfg.extra_colors) ? cfg.extra_colors : [];
   const chipsBox = document.getElementById('musicExtraColorChips');
@@ -2303,7 +2394,14 @@ function renderMusicUI(m) {
   const rawSpecCols = (media.spectrum_cols && media.spectrum_cols.length === 20)
     ? media.spectrum_cols
     : ((tr.spectrum_cols && tr.spectrum_cols.length === 20) ? tr.spectrum_cols : ((media.palette && media.palette.length ? media.palette : tr.palette) || []));
-  const specCols = composePreviewSpectrumColors(rawSpecCols, extraColors, cfg.blend_theme || '', cfg.blend_theme_mix ?? 0.35);
+  const rawBlend = cfg.blend_theme || '';
+  const previewBlendTheme = (rawBlend === 'underlying' || rawBlend === 'auto')
+    ? adoptedTheme
+    : (rawBlend || (musicAdoptEnabled && adoptedTheme ? adoptedTheme : ''));
+  const previewBlendMix = (rawBlend === 'underlying' || rawBlend === 'auto')
+    ? Math.max(cfg.blend_theme_mix ?? 0.35, cfg.underlying_theme_mix ?? 0.72)
+    : (rawBlend ? (cfg.blend_theme_mix ?? 0.35) : (adoptedTheme ? (cfg.underlying_theme_mix ?? 0.72) : 0));
+  const specCols = composePreviewSpectrumColors(rawSpecCols, extraColors, previewBlendTheme, previewBlendMix);
   lastSpectrumColors = specCols;
   updateSpectrumBars(rich.bands20 || tel.bands20 || rich.bands || tel.bands || [], specCols);
 
@@ -2345,6 +2443,22 @@ async function toggleMusicAuto() {
   await updateMusicSettings({ auto_music_mode: !musicAutoEnabled });
 }
 
+async function toggleMusicAdoptUnderlying() {
+  await updateMusicSettings({ auto_adopt_underlying_theme: !musicAdoptEnabled });
+}
+
+function onMusicUnderlyingMixPreview() {
+  const s = document.getElementById('musicUnderlyingMixSlider');
+  const lbl = document.getElementById('musicUnderlyingMixLabel');
+  if (s && lbl) lbl.textContent = `${parseInt(s.value, 10)}%`;
+}
+
+async function pushMusicUnderlyingMix() {
+  const s = document.getElementById('musicUnderlyingMixSlider');
+  if (!s) return;
+  await updateMusicSettings({ underlying_theme_mix: parseInt(s.value, 10) / 100.0 });
+}
+
 async function toggleMusicAutoGain() {
   await updateMusicSettings({ auto_gain: !musicAutoGainEnabled });
 }
@@ -2375,6 +2489,29 @@ async function pushMusicBlendMix() {
   const s = document.getElementById('musicBlendMixSlider');
   if (!s) return;
   await updateMusicSettings({ blend_theme_mix: parseInt(s.value, 10) / 100.0 });
+}
+
+function onMusicFusionPreview() {
+  const sp = document.getElementById('musicFusionSpecSlider');
+  const bt = document.getElementById('musicFusionBeatSlider');
+  const pl = document.getElementById('musicFusionPalSlider');
+  const sl = document.getElementById('musicFusionSpecLabel');
+  const bl = document.getElementById('musicFusionBeatLabel');
+  const pll = document.getElementById('musicFusionPalLabel');
+  if (sp && sl) sl.textContent = `${parseInt(sp.value, 10)}%`;
+  if (bt && bl) bl.textContent = `${parseInt(bt.value, 10)}%`;
+  if (pl && pll) pll.textContent = `${parseInt(pl.value, 10)}%`;
+}
+
+async function pushMusicFusionMix() {
+  const sp = document.getElementById('musicFusionSpecSlider');
+  const bt = document.getElementById('musicFusionBeatSlider');
+  const pl = document.getElementById('musicFusionPalSlider');
+  await updateMusicSettings({
+    game_music_spectrum_mix: sp ? parseInt(sp.value, 10) / 100.0 : 0.52,
+    game_music_beat_mix: bt ? parseInt(bt.value, 10) / 100.0 : 0.70,
+    game_music_palette_mix: pl ? parseInt(pl.value, 10) / 100.0 : 0.35,
+  });
 }
 
 async function addMusicExtraColor() {

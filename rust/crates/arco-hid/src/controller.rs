@@ -514,7 +514,7 @@ fn discover_8bitdo_vendor_hid() -> Option<(String, u16)> {
 fn discover_8bitdo_ble_gamepad() -> Option<(String, u16)> {
     for path in enumerate_hid_paths_filtered(VENDOR_ID_8BITDO, None) {
         let lower = path.to_ascii_lowercase();
-        if !lower.contains("dev_vid&12") {
+        if !lower.contains("dev_vid&") {
             continue;
         }
         let Ok(h) = open_hid_feature_device(&path) else { continue };
@@ -608,10 +608,16 @@ pub fn ensure_controller_tracker_started() {
         // heartbeats refresh the temp file only every ~2s instead of every 400ms.
         let mut live_state =
             LiveStatePublisher::new(Duration::from_secs(2), Duration::from_millis(250));
+        let mut active_gamepad = false;
         loop {
-            std::thread::sleep(Duration::from_millis(16)); // ~60 Hz
+            std::thread::sleep(Duration::from_millis(if active_gamepad { 16 } else { 250 }));
             let x_sample = poll_xinput();
-            let scan_hid = last_hid_scan.elapsed() >= Duration::from_secs(2);
+            let scan_interval = if active_gamepad {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            };
+            let scan_hid = last_hid_scan.elapsed() >= scan_interval;
             let hid_found = if scan_hid {
                 last_hid_scan = Instant::now();
                 discover_8bitdo_vendor_hid()
@@ -672,6 +678,7 @@ pub fn ensure_controller_tracker_started() {
                         g.conn_type = "Disconnected".to_string();
                     }
                 }
+                active_gamepad = x_sample.is_some() || g.connected || g.vendor_hid_ready || g.ble_gamepad_ready;
                 let (fg, bg) = g.resolve_target_led_color();
                 let changed = g.force_hw_sync
                     || g.last_hw_mode != g.cfg.led_mode
@@ -736,6 +743,13 @@ pub fn save_controller_config(mut cfg: ControllerConfig) -> Result<ControllerCon
     g.cfg = cfg.clone();
     g.force_hw_sync = true;
     Ok(cfg)
+}
+
+pub fn is_controller_connected() -> bool {
+    CONTROLLER
+        .try_lock()
+        .map(|g| g.connected)
+        .unwrap_or(false)
 }
 
 pub fn get_controller_status() -> ControllerStatus {

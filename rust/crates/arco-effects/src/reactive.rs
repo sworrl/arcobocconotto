@@ -12,8 +12,8 @@ use arco_hid::{
     KEYBOARD_ZONE,
 };
 
-use crate::engine::current_engine_audio_merged;
 use crate::key_tracker::{ensure_key_tracker_started, snapshot_reactive_keys, ReactiveSnapshot};
+use crate::modifiers::ModifierDriver;
 use crate::reactive_touch::run_extra_reactive_touch;
 use crate::themes::{blend_palette, MotionType, ThemeDef};
 
@@ -56,24 +56,39 @@ pub(crate) fn add_color(a: Color, b: Color) -> Color {
     )
 }
 
-pub(crate) async fn run_reactive_loop<F>(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>, mut render_key: F)
+pub(crate) async fn run_reactive_loop<F>(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>, mut render_key: F)
 where
     F: FnMut(usize, usize, f64, &ReactiveSnapshot) -> Color,
 {
     ensure_key_tracker_started();
-    let mut ticker = tokio::time::interval(Duration::from_millis(25));
-    let start = std::time::Instant::now();
+    let mut mods = ModifierDriver::new(theme_id);
+    let mut anim_t = 0.0f64;
+    let mut last_tick = std::time::Instant::now();
     let mut kbd = vec![Color::BLACK; 126];
+    let mut prev_kbd: Vec<Color> = Vec::new();
+    let mut next_wait = Duration::from_millis(62);
 
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = ticker.tick() => {
-                let t = start.elapsed().as_secs_f64();
+            _ = tokio::time::sleep(next_wait) => {
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                mods.step(dt);
+                anim_t += mods.effective_dt(dt);
+
                 let snap = snapshot_reactive_keys();
+                let recently_active = mods.is_active()
+                    || !snap.ripples.is_empty()
+                    || !snap.recent_trail.is_empty()
+                    || snap.last_key_time.map(|ts| snap.now.duration_since(ts).as_secs_f64() < 4.0).unwrap_or(false)
+                    || snap.last_mouse_click.map(|(ts, _)| snap.now.duration_since(ts).as_secs_f64() < 4.0).unwrap_or(false);
+                next_wait = Duration::from_millis(if recently_active { 25 } else { 62 });
+
                 for row in 0..6usize {
                     for col in 0..21usize {
-                        kbd[row * 21 + col] = render_key(row, col, t, &snap);
+                        kbd[row * 21 + col] = render_key(row, col, anim_t, &snap);
                     }
                 }
                 let mouse_flash = snap.last_mouse_click.and_then(|(ts, hue)| {
@@ -90,6 +105,7 @@ where
                         None
                     }
                 });
+
                 let mut arrays = HashMap::new();
                 for (zi, z) in fleet.zones.iter().enumerate() {
                     if zi == KEYBOARD_ZONE {
@@ -109,9 +125,17 @@ where
                         arrays.insert(zi, buf);
                     }
                 }
+                mods.apply_to_zones(&mut arrays, anim_t);
+                let out_kbd = arrays.get(&KEYBOARD_ZONE).map(|v| v.as_slice()).unwrap_or(&kbd);
+                if prev_kbd == out_kbd && mouse_flash.is_none() {
+                    continue;
+                }
+                prev_kbd.clear();
+                prev_kbd.extend_from_slice(out_kbd);
+
                 fleet.set_zone_led_arrays_reactive(&arrays);
-                let acc1 = kbd[2 * 21 + 5];
-                let acc2 = kbd[2 * 21 + 15];
+                let acc1 = out_kbd[2 * 21 + 5];
+                let acc2 = out_kbd[2 * 21 + 15];
                 if !acc1.is_black() {
                     update_controller_rig_palette(acc1, acc2);
                 }
@@ -128,162 +152,260 @@ pub async fn run_reactive_effect(name: &str, cancel: watch::Receiver<bool>, flee
         "key_supernova" => run_key_supernova(cancel, fleet).await,
         "key_heatmap" => run_key_heatmap(cancel, fleet).await,
         "key_synth_wave" => run_key_synth_wave(cancel, fleet).await,
-        "controller_hud" | "game_generative" => run_controller_hud(cancel, fleet).await,
+        "controller_hud" | "game_generative" => run_controller_hud(name, cancel, fleet).await,
         other => return run_extra_reactive_touch(other, cancel, fleet).await,
     }
     true
 }
 
-async fn run_type_follow(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
-    run_reactive_loop(cancel, fleet, |row, col, t, snap| {
-        let wpm = (snap.keys_per_sec * 0.10).clamp(0.0, 0.35);
-        let ambient_h = (0.58 + col as f64 * 0.008 + (t * 0.7 + row as f64 * 0.4).sin() * 0.03).rem_euclid(1.0);
-        let mut base = Color::from_hsv_unit(ambient_h, 0.84, 0.22 + wpm * 0.25);
-        // Multi-node comet ribbon linking consecutive recent presses
-        let rf = row as f64 * 1.35;
-        let cf = col as f64;
-        for pair in snap.recent_trail.windows(2) {
-            let (r0, c0, _, h0) = pair[0];
-            let (r1, c1, ts1, h1) = pair[1];
-            let age = snap.now.duration_since(ts1).as_secs_f64();
-            if age > 1.35 { continue; }
-            let dx = c1 - c0;
-            let dy = (r1 - r0) * 1.35;
-            let len2 = dx * dx + dy * dy;
-            if len2 < 0.05 { continue; }
-            let u = (((cf - c0) * dx + (rf - r0 * 1.35) * dy) / len2).clamp(0.0, 1.0);
-            let dist = (cf - (c0 + u * dx)).hypot(rf - (r0 * 1.35 + u * dy));
-            if dist < 1.15 {
-                let fade = (1.0 - age / 1.35).powf(1.4) * (1.0 - dist / 1.15);
-                let rh = (h0 * (1.0 - u) + h1 * u + age * 0.2).rem_euclid(1.0);
-                base = add_color(base, Color::from_hsv_unit(rh, 0.88, fade * 0.72));
-            }
-        }
-        if let Some(lk) = snap.last_key_time {
-            let idle_age = snap.now.duration_since(lk).as_secs_f64();
-            if idle_age < 4.0 {
-                let dr = rf - snap.cursor_row * 1.35;
-                let dc = cf - snap.cursor_col;
-                let dist = dr.hypot(dc);
-                if dist < 3.0 {
-                    let fade = (1.0 - idle_age / 4.0).max(0.0);
-                    let halo = (1.0 - dist / 3.0).powf(1.9) * fade;
-                    base = add_color(base, Color::from_hsv_unit((t * 0.35).rem_euclid(1.0), 0.75, 0.90 * halo));
+pub(crate) fn is_classic_reactive_theme(name: &str) -> bool {
+    matches!(
+        name,
+        "type_follow"
+            | "key_ripple"
+            | "key_crosshair"
+            | "key_supernova"
+            | "key_heatmap"
+            | "key_synth_wave"
+    )
+}
+
+pub(crate) fn render_classic_reactive_cell(
+    name: &str,
+    row: usize,
+    col: usize,
+    t: f64,
+    snap: &ReactiveSnapshot,
+    smooth_cpu: f64,
+    smooth_gpu: f64,
+) -> Option<Color> {
+    let out = match name {
+        "type_follow" => {
+            let wpm = (snap.keys_per_sec * 0.10).clamp(0.0, 0.35);
+            let ambient_h = (0.58 + col as f64 * 0.008 + (t * 0.7 + row as f64 * 0.4).sin() * 0.03).rem_euclid(1.0);
+            let mut base = Color::from_hsv_unit(ambient_h, 0.84, 0.22 + wpm * 0.25);
+            let rf = row as f64 * 1.35;
+            let cf = col as f64;
+            for pair in snap.recent_trail.windows(2) {
+                let (r0, c0, _, h0) = pair[0];
+                let (r1, c1, ts1, h1) = pair[1];
+                let age = snap.now.duration_since(ts1).as_secs_f64();
+                if age > 1.35 { continue; }
+                let dx = c1 - c0;
+                let dy = (r1 - r0) * 1.35;
+                let len2 = dx * dx + dy * dy;
+                if len2 < 0.05 { continue; }
+                let u = (((cf - c0) * dx + (rf - r0 * 1.35) * dy) / len2).clamp(0.0, 1.0);
+                let dist = (cf - (c0 + u * dx)).hypot(rf - (r0 * 1.35 + u * dy));
+                if dist < 1.15 {
+                    let fade = (1.0 - age / 1.35).powf(1.4) * (1.0 - dist / 1.15);
+                    let rh = (h0 * (1.0 - u) + h1 * u + age * 0.2).rem_euclid(1.0);
+                    base = add_color(base, Color::from_hsv_unit(rh, 0.88, fade * 0.72));
                 }
             }
+            if let Some(lk) = snap.last_key_time {
+                let idle_age = snap.now.duration_since(lk).as_secs_f64();
+                if idle_age < 4.0 {
+                    let dr = rf - snap.cursor_row * 1.35;
+                    let dc = cf - snap.cursor_col;
+                    let dist = dr.hypot(dc);
+                    if dist < 3.0 {
+                        let fade = (1.0 - idle_age / 4.0).max(0.0);
+                        let halo = (1.0 - dist / 3.0).powf(1.9) * fade;
+                        base = add_color(base, Color::from_hsv_unit((t * 0.35).rem_euclid(1.0), 0.75, 0.90 * halo));
+                    }
+                }
+            }
+            if let Some(lp) = snap.last_press[row][col] {
+                let age = snap.now.duration_since(lp).as_secs_f64();
+                if (0.0..2.8).contains(&age) {
+                    let norm = age / 2.8;
+                    let intensity = (1.0 - norm).powf(1.55);
+                    let trail = if age < 0.14 {
+                        Color::WHITE.blend(Color::new(0, 255, 230), age / 0.14)
+                    } else {
+                        Color::from_hsv_unit((snap.key_hue[row][col] + age * 0.28).rem_euclid(1.0), 0.95, intensity)
+                    };
+                    base = add_color(base, trail);
+                }
+            }
+            base
         }
-        if let Some(lp) = snap.last_press[row][col] {
-            let age = snap.now.duration_since(lp).as_secs_f64();
-            if (0.0..2.8).contains(&age) {
-                let norm = age / 2.8;
-                let intensity = (1.0 - norm).powf(1.55);
-                let trail = if age < 0.14 {
-                    Color::WHITE.blend(Color::new(0, 255, 230), age / 0.14)
-                } else {
-                    Color::from_hsv_unit((snap.key_hue[row][col] + age * 0.28).rem_euclid(1.0), 0.95, intensity)
-                };
-                base = add_color(base, trail);
+        "key_ripple" => {
+            let ambient_h = (0.62 + col as f64 * 0.006 + (t * 0.5).sin() * 0.02).rem_euclid(1.0);
+            let mut out = Color::from_hsv_unit(ambient_h, 0.85, 0.20);
+            let mut overlap = 0.0f64;
+            for rp in &snap.ripples {
+                let age = snap.now.duration_since(rp.start).as_secs_f64();
+                if !(0.0..=1.65).contains(&age) { continue; }
+                let dist = ((row as f64 - rp.row) * 1.65).hypot(col as f64 - rp.col);
+                let ring_dist = (dist - age * 21.0).abs();
+                if ring_dist < 1.95 {
+                    let env = ((ring_dist / 1.95) * (std::f64::consts::PI / 2.0)).cos();
+                    let amp = env * env * (1.0 - age / 1.65).powf(1.30);
+                    overlap += amp;
+                    let s = if dist < 1.2 && age < 0.15 { 0.22 } else { 0.92 };
+                    out = add_color(out, Color::from_hsv_unit((rp.hue + dist * 0.035).rem_euclid(1.0), s, amp));
+                }
+            }
+            if overlap > 0.72 {
+                out = add_color(out, Color::WHITE.scale(((overlap - 0.72) * 0.65).clamp(0.0, 0.65)));
+            }
+            if let Some(lp) = snap.last_press[row][col] {
+                let age = snap.now.duration_since(lp).as_secs_f64();
+                if (0.0..0.65).contains(&age) {
+                    out = add_color(out, Color::from_hsv_unit(snap.key_hue[row][col], 0.45, (1.0 - age / 0.65) * 0.92));
+                }
+            }
+            out
+        }
+        "key_crosshair" => {
+            let mut out = Color::from_hsv_unit((0.76 + row as f64 * 0.02).rem_euclid(1.0), 0.85, 0.20);
+            let mut beam_hits = 0u8;
+            for rp in &snap.ripples {
+                let age = snap.now.duration_since(rp.start).as_secs_f64();
+                if !(0.0..=0.80).contains(&age) { continue; }
+                let r_idx = rp.row.round() as usize;
+                let c_idx = rp.col.round() as usize;
+                if row != r_idx && col != c_idx { continue; }
+                let dist = if row == r_idx { (col as f64 - rp.col).abs() } else { (row as f64 - rp.row).abs() * 2.2 };
+                let beam_pos = age * 34.0;
+                if dist <= beam_pos + 1.5 {
+                    let tf = (1.0 - (beam_pos - dist) / 10.5).max(0.0) * (1.0 - age / 0.80);
+                    if tf > 0.0 {
+                        beam_hits = beam_hits.saturating_add(1);
+                        out = add_color(out, Color::from_hsv_unit((rp.hue + 0.12).rem_euclid(1.0), 0.85, (tf * 1.25).min(1.0)));
+                    }
+                }
+            }
+            if beam_hits >= 2 {
+                out = add_color(out, Color::new(255, 250, 225).scale(0.65));
+            }
+            if let Some(lp) = snap.last_press[row][col] {
+                let age = snap.now.duration_since(lp).as_secs_f64();
+                if (0.0..0.9).contains(&age) {
+                    let f = 1.0 - age / 0.9;
+                    out = add_color(out, Color::new((255.0 * f) as u8, (240.0 * f) as u8, (255.0 * f) as u8));
+                }
+            }
+            out
+        }
+        "key_supernova" => {
+            let mut out = Color::from_hsv_unit(0.45 + row as f64 * 0.015, 0.85, 0.20);
+            for rp in &snap.ripples {
+                let age = snap.now.duration_since(rp.start).as_secs_f64();
+                if !(0.0..=1.55).contains(&age) { continue; }
+                let dr = row as f64 - rp.row;
+                let dc = col as f64 - rp.col;
+                let dist = dr.hypot(dc);
+                if dist < 2.6 && age < 0.60 {
+                    let burst = (1.0 - dist / 2.6) * (1.0 - age / 0.60);
+                    out = add_color(out, Color::from_hsv_unit(rp.hue, 0.55, burst * 1.1));
+                }
+                if dc.abs() <= 1.0 && row as f64 >= rp.row {
+                    let drop_dist = (row as f64 - (rp.row + age * 7.8)).abs();
+                    if drop_dist < 1.6 {
+                        let mut ember = (1.0 - drop_dist / 1.6) * (1.0 - age / 1.55);
+                        if dc.abs() > 0.5 { ember *= 0.58; }
+                        out = add_color(out, Color::from_hsv_unit((rp.hue + 0.08).rem_euclid(1.0), 0.9, ember));
+                    }
+                }
+                if row == 5 && (0.45..=1.45).contains(&age) && dc.abs() < 2.6 {
+                    let splash = (1.0 - dc.abs() / 2.6) * (1.0 - (age - 0.45) / 1.0);
+                    out = add_color(out, Color::from_hsv_unit((rp.hue + 0.05).rem_euclid(1.0), 0.72, splash * 0.75));
+                }
+            }
+            out
+        }
+        "key_heatmap" => {
+            let u = col as f64 / 20.0;
+            let col_mix = u * u * (3.0 - 2.0 * u);
+            let row_warmth = (1.0 - row as f64 / 5.0) * 1.8;
+            let shimmer = (t * 1.4 + col as f64 * 0.28 + row as f64 * 0.45).sin() * 0.75;
+            let base_temp = smooth_cpu * (1.0 - col_mix) + smooth_gpu * col_mix + row_warmth + shimmer;
+
+            let below_heat = if row < 5 { snap.heat[row + 1][col] * 0.42 } else { 0.0 };
+            let kh = (snap.heat[row][col] + below_heat).clamp(0.0, 1.0);
+            let sb = (snap.keys_per_sec * 0.11).min(1.0);
+            let eff_temp = base_temp + kh * 36.0 + sb * 8.0;
+            let (base_col, _) = continuous_thermal_rgb(eff_temp);
+            let hw_norm = ((base_temp - 36.0) / 48.0).clamp(0.0, 1.0);
+            if kh < 0.015 {
+                base_col.scale((0.50 + hw_norm * 0.32 + sb * 0.14).min(1.0))
+            } else {
+                let mut out = base_col.scale((0.62 + hw_norm * 0.20 + kh * 0.38).min(1.0));
+                if kh > 0.60 {
+                    let glow = (((kh - 0.60) / 0.40) * 0.78).min(0.78);
+                    out = out.blend(Color::new(255, 245, 210), glow);
+                }
+                out
             }
         }
-        base
+        "key_synth_wave" => {
+            let cf = col as f64;
+            let rf = row as f64;
+            let wpm = (snap.keys_per_sec * 0.12).clamp(0.0, 1.0);
+            let mut out = if row <= 2 {
+                let sun_d = (cf - 10.0).hypot(rf - 1.5);
+                if sun_d < 3.2 + wpm * 0.9 {
+                    let stripe = if row == 2 && ((t * 2.5).sin() > 0.3) { 0.68 } else { 1.0 };
+                    Color::new(255, 225, 45).blend(Color::new(255, 0, 128), (rf / 2.2).clamp(0.0, 1.0)).scale(0.62 * stripe + wpm * 0.22)
+                } else {
+                    let wave = (cf * 0.22 - t * 1.8 + rf * 0.35).sin();
+                    Color::from_hsv_unit((0.82 + wave * 0.08).rem_euclid(1.0), 0.90, 0.32)
+                }
+            } else {
+                let grid_z = (rf - 2.0) * 1.6 - t * (2.2 + wpm * 3.0);
+                let h_line = (0.5 + 0.5 * (grid_z * 2.4).sin()).powf(3.0);
+                Color::new(22, 6, 48).blend(Color::new(255, 0, 165), h_line * 0.55)
+            };
+            for rp in &snap.ripples {
+                let age = snap.now.duration_since(rp.start).as_secs_f64();
+                if !(0.0..=1.3).contains(&age) { continue; }
+                let dist = ((rf - rp.row) * 1.6).hypot(cf - rp.col);
+                let ring_diff = (dist - age * 19.5).abs();
+                if ring_diff < 1.8 {
+                    let env = 1.0 - ring_diff / 1.8;
+                    let fade = 1.0 - age / 1.3;
+                    let inv_col = Color::from_hsv_unit(0.50 + dist * 0.02, 0.9, env * fade);
+                    out = out.blend(Color::new(0, 255, 255), env * fade * 0.88);
+                    out = add_color(out, inv_col.scale(0.5));
+                }
+            }
+            if let Some(lp) = snap.last_press[row][col] {
+                let age = snap.now.duration_since(lp).as_secs_f64();
+                if (0.0..0.8).contains(&age) {
+                    out = out.blend(Color::new(255, 255, 180), (1.0 - age / 0.8).powf(1.5));
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+async fn run_type_follow(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
+    run_reactive_loop("type_follow", cancel, fleet, |row, col, t, snap| {
+        render_classic_reactive_cell("type_follow", row, col, t, snap, 50.0, 46.0).unwrap_or(Color::BLACK)
     }).await;
 }
 
 async fn run_key_ripple(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
-    run_reactive_loop(cancel, fleet, |row, col, t, snap| {
-        let ambient_h = (0.62 + col as f64 * 0.006 + (t * 0.5).sin() * 0.02).rem_euclid(1.0);
-        let mut out = Color::from_hsv_unit(ambient_h, 0.85, 0.20);
-        let mut overlap = 0.0f64;
-        for rp in &snap.ripples {
-            let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.65).contains(&age) { continue; }
-            let dist = ((row as f64 - rp.row) * 1.65).hypot(col as f64 - rp.col);
-            let ring_dist = (dist - age * 21.0).abs();
-            if ring_dist < 1.95 {
-                let env = ((ring_dist / 1.95) * (std::f64::consts::PI / 2.0)).cos();
-                let amp = env * env * (1.0 - age / 1.65).powf(1.30);
-                overlap += amp;
-                let s = if dist < 1.2 && age < 0.15 { 0.22 } else { 0.92 };
-                out = add_color(out, Color::from_hsv_unit((rp.hue + dist * 0.035).rem_euclid(1.0), s, amp));
-            }
-        }
-        // Constructive multi-ring wave interference bloom
-        if overlap > 0.72 {
-            out = add_color(out, Color::WHITE.scale(((overlap - 0.72) * 0.65).clamp(0.0, 0.65)));
-        }
-        if let Some(lp) = snap.last_press[row][col] {
-            let age = snap.now.duration_since(lp).as_secs_f64();
-            if (0.0..0.65).contains(&age) {
-                out = add_color(out, Color::from_hsv_unit(snap.key_hue[row][col], 0.45, (1.0 - age / 0.65) * 0.92));
-            }
-        }
-        out
+    run_reactive_loop("key_ripple", cancel, fleet, |row, col, t, snap| {
+        render_classic_reactive_cell("key_ripple", row, col, t, snap, 50.0, 46.0).unwrap_or(Color::BLACK)
     }).await;
 }
 
 async fn run_key_crosshair(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
-    run_reactive_loop(cancel, fleet, |row, col, _t, snap| {
-        let mut out = Color::from_hsv_unit((0.76 + row as f64 * 0.02).rem_euclid(1.0), 0.85, 0.20);
-        let mut beam_hits = 0u8;
-        for rp in &snap.ripples {
-            let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=0.80).contains(&age) { continue; }
-            let r_idx = rp.row.round() as usize;
-            let c_idx = rp.col.round() as usize;
-            if row != r_idx && col != c_idx { continue; }
-            let dist = if row == r_idx { (col as f64 - rp.col).abs() } else { (row as f64 - rp.row).abs() * 2.2 };
-            let beam_pos = age * 34.0;
-            if dist <= beam_pos + 1.5 {
-                let tf = (1.0 - (beam_pos - dist) / 10.5).max(0.0) * (1.0 - age / 0.80);
-                if tf > 0.0 {
-                    beam_hits = beam_hits.saturating_add(1);
-                    out = add_color(out, Color::from_hsv_unit((rp.hue + 0.12).rem_euclid(1.0), 0.85, (tf * 1.25).min(1.0)));
-                }
-            }
-        }
-        // Bright flare node where two orthogonal laser beams intersect
-        if beam_hits >= 2 {
-            out = add_color(out, Color::new(255, 250, 225).scale(0.65));
-        }
-        if let Some(lp) = snap.last_press[row][col] {
-            let age = snap.now.duration_since(lp).as_secs_f64();
-            if (0.0..0.9).contains(&age) {
-                let f = 1.0 - age / 0.9;
-                out = add_color(out, Color::new((255.0 * f) as u8, (240.0 * f) as u8, (255.0 * f) as u8));
-            }
-        }
-        out
+    run_reactive_loop("key_crosshair", cancel, fleet, |row, col, t, snap| {
+        render_classic_reactive_cell("key_crosshair", row, col, t, snap, 50.0, 46.0).unwrap_or(Color::BLACK)
     }).await;
 }
 
 async fn run_key_supernova(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
-    run_reactive_loop(cancel, fleet, |row, col, _t, snap| {
-        let mut out = Color::from_hsv_unit(0.45 + row as f64 * 0.015, 0.85, 0.20);
-        for rp in &snap.ripples {
-            let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.55).contains(&age) { continue; }
-            let dr = row as f64 - rp.row;
-            let dc = col as f64 - rp.col;
-            let dist = dr.hypot(dc);
-            if dist < 2.6 && age < 0.60 {
-                let burst = (1.0 - dist / 2.6) * (1.0 - age / 0.60);
-                out = add_color(out, Color::from_hsv_unit(rp.hue, 0.55, burst * 1.1));
-            }
-            if dc.abs() <= 1.0 && row as f64 >= rp.row {
-                let drop_dist = (row as f64 - (rp.row + age * 7.8)).abs();
-                if drop_dist < 1.6 {
-                    let mut ember = (1.0 - drop_dist / 1.6) * (1.0 - age / 1.55);
-                    if dc.abs() > 0.5 { ember *= 0.58; }
-                    out = add_color(out, Color::from_hsv_unit((rp.hue + 0.08).rem_euclid(1.0), 0.9, ember));
-                }
-            }
-            // Bottom-row ember bounce splatter when falling streak hits row 5
-            if row == 5 && (0.45..=1.45).contains(&age) && dc.abs() < 2.6 {
-                let splash = (1.0 - dc.abs() / 2.6) * (1.0 - (age - 0.45) / 1.0);
-                out = add_color(out, Color::from_hsv_unit((rp.hue + 0.05).rem_euclid(1.0), 0.72, splash * 0.75));
-            }
-        }
-        out
+    run_reactive_loop("key_supernova", cancel, fleet, |row, col, t, snap| {
+        render_classic_reactive_cell("key_supernova", row, col, t, snap, 50.0, 46.0).unwrap_or(Color::BLACK)
     }).await;
 }
 
@@ -293,7 +415,7 @@ async fn run_key_heatmap(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     let (mut target_cpu, mut target_gpu) = (50.0f64, 46.0f64);
     let (mut smooth_cpu, mut smooth_gpu) = (50.0f64, 46.0f64);
 
-    run_reactive_loop(cancel, fleet, move |row, col, t, snap| {
+    run_reactive_loop("key_heatmap", cancel, fleet, move |row, col, t, snap| {
         if row == 0 && col == 0 {
             if !seeded || t - last_poll_t >= 0.10 {
                 let ex = get_exhaust_status();
@@ -309,73 +431,13 @@ async fn run_key_heatmap(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
             smooth_cpu += (target_cpu - smooth_cpu) * 0.08;
             smooth_gpu += (target_gpu - smooth_gpu) * 0.08;
         }
-        let u = col as f64 / 20.0;
-        let col_mix = u * u * (3.0 - 2.0 * u);
-        let row_warmth = (1.0 - row as f64 / 5.0) * 1.8;
-        let shimmer = (t * 1.4 + col as f64 * 0.28 + row as f64 * 0.45).sin() * 0.75;
-        let base_temp = smooth_cpu * (1.0 - col_mix) + smooth_gpu * col_mix + row_warmth + shimmer;
-
-        // Rising convection heat from warm keys below
-        let below_heat = if row < 5 { snap.heat[row + 1][col] * 0.42 } else { 0.0 };
-        let kh = (snap.heat[row][col] + below_heat).clamp(0.0, 1.0);
-        let sb = (snap.keys_per_sec * 0.11).min(1.0);
-        let eff_temp = base_temp + kh * 36.0 + sb * 8.0;
-        let (base_col, _) = continuous_thermal_rgb(eff_temp);
-        let hw_norm = ((base_temp - 36.0) / 48.0).clamp(0.0, 1.0);
-        if kh < 0.015 {
-            base_col.scale((0.50 + hw_norm * 0.32 + sb * 0.14).min(1.0))
-        } else {
-            let mut out = base_col.scale((0.62 + hw_norm * 0.20 + kh * 0.38).min(1.0));
-            if kh > 0.60 {
-                let glow = (((kh - 0.60) / 0.40) * 0.78).min(0.78);
-                out = out.blend(Color::new(255, 245, 210), glow);
-            }
-            out
-        }
+        render_classic_reactive_cell("key_heatmap", row, col, t, snap, smooth_cpu, smooth_gpu).unwrap_or(Color::BLACK)
     }).await;
 }
 
 async fn run_key_synth_wave(cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
-    run_reactive_loop(cancel, fleet, |row, col, t, snap| {
-        let cf = col as f64;
-        let rf = row as f64;
-        let wpm = (snap.keys_per_sec * 0.12).clamp(0.0, 1.0);
-        let mut out = if row <= 2 {
-            // Pulsing Outrun sunset sky and horizon sun
-            let sun_d = (cf - 10.0).hypot(rf - 1.5);
-            if sun_d < 3.2 + wpm * 0.9 {
-                let stripe = if row == 2 && ((t * 2.5).sin() > 0.3) { 0.68 } else { 1.0 };
-                Color::new(255, 225, 45).blend(Color::new(255, 0, 128), (rf / 2.2).clamp(0.0, 1.0)).scale(0.62 * stripe + wpm * 0.22)
-            } else {
-                let wave = (cf * 0.22 - t * 1.8 + rf * 0.35).sin();
-                Color::from_hsv_unit((0.82 + wave * 0.08).rem_euclid(1.0), 0.90, 0.32)
-            }
-        } else {
-            // Scrolling perspective grid lines accelerated by typing
-            let grid_z = (rf - 2.0) * 1.6 - t * (2.2 + wpm * 3.0);
-            let h_line = (0.5 + 0.5 * (grid_z * 2.4).sin()).powf(3.0);
-            Color::new(22, 6, 48).blend(Color::new(255, 0, 165), h_line * 0.55)
-        };
-        for rp in &snap.ripples {
-            let age = snap.now.duration_since(rp.start).as_secs_f64();
-            if !(0.0..=1.3).contains(&age) { continue; }
-            let dist = ((rf - rp.row) * 1.6).hypot(cf - rp.col);
-            let ring_diff = (dist - age * 19.5).abs();
-            if ring_diff < 1.8 {
-                let env = 1.0 - ring_diff / 1.8;
-                let fade = 1.0 - age / 1.3;
-                let inv_col = Color::from_hsv_unit(0.50 + dist * 0.02, 0.9, env * fade);
-                out = out.blend(Color::new(0, 255, 255), env * fade * 0.88);
-                out = add_color(out, inv_col.scale(0.5));
-            }
-        }
-        if let Some(lp) = snap.last_press[row][col] {
-            let age = snap.now.duration_since(lp).as_secs_f64();
-            if (0.0..0.8).contains(&age) {
-                out = out.blend(Color::new(255, 255, 180), (1.0 - age / 0.8).powf(1.5));
-            }
-        }
-        out
+    run_reactive_loop("key_synth_wave", cancel, fleet, |row, col, t, snap| {
+        render_classic_reactive_cell("key_synth_wave", row, col, t, snap, 50.0, 46.0).unwrap_or(Color::BLACK)
     }).await;
 }
 
@@ -433,6 +495,19 @@ pub fn compute_pad_weight(
     }
 }
 
+#[derive(Clone)]
+pub struct GameMusicFusionInput {
+    pub mode: String,
+    pub spectrum_mix: f64,
+    pub beat_mix: f64,
+    pub palette_mix: f64,
+    pub sample: crate::music::MusicSample,
+    pub colors: crate::music::SpectrumColorFrame,
+    pub bar_heights: [f64; 21],
+    pub peaks: [f64; 21],
+    pub active: bool,
+}
+
 pub fn render_game_mechanics_frame(
     theme: &GameGenerativeTheme,
     inp: &ControllerInputState,
@@ -443,18 +518,55 @@ pub fn render_game_mechanics_frame(
     audio_level: f64,
     t: f64,
 ) -> (Vec<Color>, Color, Color) {
+    render_game_mechanics_frame_with_fusion(theme, inp, snap, screen, wave_h, wave_hue, audio_level, t, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_game_mechanics_frame_with_fusion(
+    theme: &GameGenerativeTheme,
+    inp: &ControllerInputState,
+    snap: &ReactiveSnapshot,
+    screen: &ScreenColorSnapshot,
+    wave_h: &[[f64; 21]; 6],
+    wave_hue: &[[f64; 21]; 6],
+    audio_level: f64,
+    t: f64,
+    fusion: Option<&GameMusicFusionInput>,
+) -> (Vec<Color>, Color, Color) {
     let sb = if screen.enabled && screen.valid {
         (screen.blend * screen.validity).clamp(0.0, 0.88)
     } else {
         0.0
     };
+    let fuse = fusion.filter(|f| f.active && f.mode != "off");
+    let fuse_mode = fuse.map(|f| f.mode.as_str()).unwrap_or("off");
+    let do_spectrum = matches!(fuse_mode, "full" | "spectrum_overlay");
+    let do_beats = matches!(fuse_mode, "full" | "beat_mechanics");
+    let do_zone_split = fuse_mode == "zone_split";
+    let pal_mix = fuse.map(|f| f.palette_mix.clamp(0.0, 1.0)).unwrap_or(0.0);
+    let spec_mix = fuse.map(|f| f.spectrum_mix.clamp(0.0, 1.0)).unwrap_or(0.0);
+    let bm = if do_beats {
+        fuse.map(|f| f.beat_mix.clamp(0.0, 1.0)).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let ms = fuse.map(|f| f.sample);
+    let kick = ms.map(|s| s.kick).unwrap_or(0.0) * bm;
+    let snare = ms.map(|s| s.snare).unwrap_or(0.0) * bm;
+    let hihat = ms.map(|s| s.hihat).unwrap_or(0.0) * bm;
+    let beat = ms.map(|s| s.beat).unwrap_or(0.0);
+
     let pal: [Color; 4] = std::array::from_fn(|i| {
-        let base = theme.ambient_palette[i];
+        let mut base = theme.ambient_palette[i];
         if sb > 0.01 {
-            base.blend(screen.palette[i], sb * 0.75)
-        } else {
-            base
+            base = base.blend(screen.palette[i], sb * 0.75);
         }
+        if let Some(f) = fuse {
+            if pal_mix > 0.01 {
+                base = base.blend(f.colors.pal[i], pal_mix);
+            }
+        }
+        base
     });
     let spd = if theme.wave_speed_scale > 0.0 {
         theme.wave_speed_scale
@@ -479,7 +591,12 @@ pub fn render_game_mechanics_frame(
     let r_mag = rx.hypot(ry).min(1.0);
     let w_held = snap.last_press[2][3].map(|ts| snap.now.duration_since(ts).as_secs_f64() < 0.22).unwrap_or(false);
     let s_held = snap.last_press[3][3].map(|ts| snap.now.duration_since(ts).as_secs_f64() < 0.22).unwrap_or(false);
-    let eff_throttle = rt.max(if w_held { 0.75 } else { 0.0 });
+    let beat_throttle = if matches!(mech, "podracer" | "arena_racer" | "space_flight" | "mecha") {
+        kick * 0.45
+    } else {
+        0.0
+    };
+    let eff_throttle = rt.max(if w_held { 0.75 } else { 0.0 }).max(beat_throttle).clamp(0.0, 1.0);
     let eff_brake = lt.max(if s_held { 0.70 } else { 0.0 });
 
     let lmb_age = snap
@@ -538,6 +655,41 @@ pub fn render_game_mechanics_frame(
                 out = out.blend(sc, sb * 0.82);
             }
 
+            // Music spectrum underlay (rendered under game mechanics, highlights, and ripples)
+            if let Some(f) = fuse {
+                let ci = col.min(19);
+                let col_mix = (pal_mix + 0.15).clamp(0.0, 1.0);
+                let bar_base = pal[ci % 3].blend(f.colors.col_base[ci], col_mix);
+                let bar_top = pal[(ci + 1) % 3].blend(f.colors.col_top[ci], col_mix);
+                if do_spectrum && spec_mix > 0.01 {
+                    let from_bot = (5 - row) as f64;
+                    let bar_h = f.bar_heights[col];
+                    if bar_h > from_bot {
+                        let fill = (bar_h - from_bot).clamp(0.0, 1.0).powf(1.25);
+                        let mut bar_c = bar_base.blend(bar_top, (from_bot / 5.0).powf(1.1));
+                        if bar_h - from_bot < 0.85 {
+                            bar_c = bar_c.blend(f.colors.highlight, (0.35 + beat * 0.40) * fill);
+                        }
+                        out = out.blend(bar_c, (fill * spec_mix).clamp(0.0, 0.92));
+                    }
+                    let pk = f.peaks[col];
+                    if pk > 0.35 {
+                        let cd = (pk - (from_bot + 0.5)).abs();
+                        if cd < 0.50 {
+                            let w = (-(cd * cd) / 0.08).exp().max(1.0 - cd / 0.50);
+                            let cap_c = f.colors.highlight.blend(bar_top, 0.30).blend(Color::WHITE, 0.22);
+                            out = out.blend(cap_c, (w * spec_mix * 0.92).clamp(0.0, 0.92));
+                        }
+                    }
+                } else if do_zone_split && row == 0 && spec_mix > 0.01 {
+                    let bv = (f.bar_heights[col] / 6.0).clamp(0.0, 1.0);
+                    if bv > 0.05 {
+                        let strip_c = bar_base.blend(bar_top, bv).blend(f.colors.highlight, beat * 0.35);
+                        out = out.blend(strip_c, (bv * spec_mix * 0.45).clamp(0.0, 0.65));
+                    }
+                }
+            }
+
             // Mechanics-specific telemetry & reactive layer
             match mech {
                 "podracer" => {
@@ -584,6 +736,14 @@ pub fn render_game_mechanics_frame(
                     }
                     if row == 5 && eff_brake > 0.08 {
                         out = out.blend(Color::new(255, 22, 22), eff_brake * 0.88);
+                    }
+                    if do_beats && bm > 0.01 {
+                        if (col == 0 || col == 20) && kick > 0.10 {
+                            out = add_color(out, pal[1].scale(kick * 0.55));
+                        }
+                        if row == 5 && snare > 0.12 {
+                            out = add_color(out, pal[0].scale(snare * 0.45));
+                        }
                     }
                     if lx.abs() > 0.08 {
                         let side = if lx > 0.0 { cf / 20.0 } else { (20.0 - cf) / 20.0 };
@@ -665,6 +825,20 @@ pub fn render_game_mechanics_frame(
                 }
             }
 
+            // Universal beat accents (kick perimeter shock, snare row-0/edge flash, hi-hat shimmer)
+            if do_beats && bm > 0.01 && mech != "sim_racer" {
+                let hi_col = fuse.map(|f| f.colors.highlight).unwrap_or(pal[1]);
+                if kick > 0.12 && (col <= 1 || col >= 19 || row == 5) {
+                    out = add_color(out, pal[0].blend(hi_col, 0.35).scale(kick * 0.52));
+                }
+                if snare > 0.12 && (row == 0 || col <= 2 || col >= 18) {
+                    out = add_color(out, hi_col.scale(snare * 0.42));
+                }
+                if hihat > 0.15 && row == 0 && (col % 2 == 0) {
+                    out = add_color(out, Color::WHITE.blend(hi_col, 0.55).scale(hihat * 0.38));
+                }
+            }
+
             // Key highlights: clean on pad-primary games (zero WASD clutter!), crisp on KBM/hybrid
             let (hl_col, hl_mix) = eval_context_key_highlight_with_mode(theme, &pal, row, col, t, pad_w, kbm_w);
             if hl_mix > 0.0 {
@@ -709,26 +883,95 @@ pub fn render_game_mechanics_frame(
     (kbd, live_primary, live_secondary)
 }
 
-async fn run_controller_hud(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
+async fn run_controller_hud(theme_id: &str, mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>) {
     ensure_controller_tracker_started();
     ensure_key_tracker_started();
+    let mut mods = ModifierDriver::new(theme_id);
+    let mut anim_t = 0.0f64;
+    let mut last_tick = std::time::Instant::now();
     let mut wave_h = [[0.0f64; 21]; 6];
     let mut wave_prev = [[0.0f64; 21]; 6];
     let mut wave_hue = [[0.0f64; 21]; 6];
+    let mut spec_peaks = [0.0f64; 21];
+    let mut spec_vel = [0.0f64; 21];
+    let mut spec_hold = [std::time::Instant::now(); 21];
+    let mut media_idle_since: Option<std::time::Instant> = None;
     let mut ticker = tokio::time::interval(Duration::from_millis(25));
-    let start = std::time::Instant::now();
+    let dt = 0.025;
 
     loop {
         tokio::select! {
             _ = cancel.changed() => return,
             _ = ticker.tick() => {
                 mark_screen_sampler_active();
-                let t = start.elapsed().as_secs_f64();
+                let now = std::time::Instant::now();
+                let real_dt = now.duration_since(last_tick).as_secs_f64().clamp(0.005, 0.10);
+                last_tick = now;
+                mods.step(real_dt);
+                anim_t += mods.effective_dt(real_dt);
+                let t = anim_t;
                 let ctl_st = get_controller_status();
                 let g_theme = get_active_game_theme();
                 let snap = snapshot_reactive_keys();
                 let screen = get_screen_color_snapshot();
-                let aud = current_engine_audio_merged(arco_media::current_audio_state_for_effects);
+                let cfg = arco_media::get_music_audio_config();
+                let media = arco_media::get_media_playback_state();
+                let ms = crate::music::sample_music_frame();
+
+                let fusion_active = if cfg.game_music_fusion == "off" {
+                    media_idle_since = None;
+                    false
+                } else if cfg.game_music_trigger == "media_only" {
+                    if media.is_playing {
+                        media_idle_since = None;
+                        true
+                    } else {
+                        let since = *media_idle_since.get_or_insert(now);
+                        now.duration_since(since).as_secs_f64() < cfg.pause_deadband_sec && ms.active
+                    }
+                } else {
+                    media_idle_since = None;
+                    ms.active || media.is_playing
+                };
+
+                let mut bar_heights = [0.0f64; 21];
+                let fusion_input = if fusion_active {
+                    for col in 0..21usize {
+                        let bv = crate::music::sample_col_band(&ms, col);
+                        bar_heights[col] = if ms.active { (bv * 6.0).clamp(0.0, 6.0) } else { 0.0 };
+                    }
+                    crate::music::step_gravity_peaks(
+                        &bar_heights,
+                        &mut spec_peaks,
+                        &mut spec_vel,
+                        &mut spec_hold,
+                        now,
+                        dt,
+                        160,
+                        13.0,
+                    );
+                    let sc = crate::music::get_live_spectrum_colors(&g_theme.ambient_palette, ms, now);
+                    if (cfg.game_music_fusion == "full" || cfg.game_music_fusion == "beat_mechanics") && ms.kick > 0.45 {
+                        wave_h[5][10] += ms.kick * cfg.game_music_beat_mix * 0.42;
+                        wave_hue[5][10] = sc.highlight.to_hsv_unit().0;
+                    }
+                    Some(GameMusicFusionInput {
+                        mode: cfg.game_music_fusion.clone(),
+                        spectrum_mix: cfg.game_music_spectrum_mix,
+                        beat_mix: cfg.game_music_beat_mix,
+                        palette_mix: cfg.game_music_palette_mix,
+                        sample: ms,
+                        colors: sc,
+                        bar_heights,
+                        peaks: spec_peaks,
+                        active: true,
+                    })
+                } else {
+                    for i in 0..21 {
+                        spec_peaks[i] = (spec_peaks[i] - 0.15).max(0.0);
+                    }
+                    None
+                };
 
                 let sig_hue = |key: &str, fallback_idx: usize| -> f64 {
                     g_theme
@@ -787,15 +1030,16 @@ async fn run_controller_hud(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
                 wave_h = next_h;
                 wave_hue = next_hue;
 
-                let (base_kbd, live_primary, live_secondary) = render_game_mechanics_frame(
+                let (base_kbd, live_primary, live_secondary) = render_game_mechanics_frame_with_fusion(
                     &g_theme,
                     &ctl_st.input,
                     &snap,
                     &screen,
                     &wave_h,
                     &wave_hue,
-                    aud.level,
+                    ms.level,
                     t,
+                    fusion_input.as_ref(),
                 );
                 // Layer 8BitDo button kinetic wave morphologies (BowWake, TidalBore, DiamondShock, SpiralVortex, CrossBeam)
                 let kbd = apply_controller_overlay_to_zone(KEYBOARD_ZONE, &base_kbd);
@@ -815,27 +1059,69 @@ async fn run_controller_hud(mut cancel: watch::Receiver<bool>, fleet: Arc<Fleet>
                     }
                 });
 
-                let mut arrays = HashMap::new();
-                for (zi, z) in fleet.zones.iter().enumerate() {
-                    if zi == KEYBOARD_ZONE {
-                        arrays.insert(zi, kbd.clone());
-                    } else if z.led_count > 0 {
-                        let denom = z.led_count.max(1);
-                        let mut buf: Vec<Color> = (0..z.led_count)
-                            .map(|i| kbd[2 * 21 + ((i * 20) / denom).min(20)])
+                let mut arrays = if let Some(ref f) = fusion_input {
+                    if f.mode == "zone_split" || f.mode == "full" {
+                        let pm = if f.mode == "zone_split" {
+                            f.palette_mix.max(0.45)
+                        } else {
+                            f.palette_mix
+                        };
+                        let periph_pal: Vec<Color> = (0..4)
+                            .map(|i| g_theme.ambient_palette[i].blend(f.colors.pal[i], pm))
                             .collect();
-                        if (5..=7).contains(&zi) {
-                            if let Some(flash) = mouse_flash {
-                                for c in &mut buf {
-                                    *c = add_color(*c, flash);
+                        let mut zmap = crate::music::sync_peripherals_with_highlight(
+                            &fleet,
+                            kbd.clone(),
+                            &periph_pal,
+                            f.colors.highlight,
+                            ms,
+                            now,
+                        );
+                        if let Some(flash) = mouse_flash {
+                            for zi in 5..=7 {
+                                if let Some(buf) = zmap.get_mut(&zi) {
+                                    for c in buf.iter_mut() {
+                                        *c = add_color(*c, flash);
+                                    }
                                 }
                             }
                         }
-                        arrays.insert(zi, buf);
+                        zmap
+                    } else {
+                        HashMap::new()
+                    }
+                } else {
+                    HashMap::new()
+                };
+
+                if arrays.is_empty() {
+                    for (zi, z) in fleet.zones.iter().enumerate() {
+                        if zi == KEYBOARD_ZONE {
+                            arrays.insert(zi, kbd.clone());
+                        } else if z.led_count > 0 {
+                            let denom = z.led_count.max(1);
+                            let mut buf: Vec<Color> = (0..z.led_count)
+                                .map(|i| kbd[2 * 21 + ((i * 20) / denom).min(20)])
+                                .collect();
+                            if (5..=7).contains(&zi) {
+                                if let Some(flash) = mouse_flash {
+                                    for c in &mut buf {
+                                        *c = add_color(*c, flash);
+                                    }
+                                }
+                            }
+                            arrays.insert(zi, buf);
+                        }
                     }
                 }
+                mods.apply_to_zones(&mut arrays, t);
                 fleet.set_zone_led_arrays_reactive(&arrays);
-                update_controller_rig_palette(live_primary, live_secondary);
+                let out_primary = if let Some(ref f) = fusion_input {
+                    live_primary.blend(f.colors.highlight, (ms.kick * f.beat_mix * 0.45).clamp(0.0, 0.55))
+                } else {
+                    live_primary
+                };
+                update_controller_rig_palette(out_primary, live_secondary);
             }
         }
     }
@@ -946,6 +1232,9 @@ mod tests {
             last_key_time: None,
             last_mouse_click: None,
             keys_per_sec: 0.0,
+            shift_held: false,
+            shift_side: 0,
+            caps_lock: false,
         }
     }
 
@@ -1014,5 +1303,80 @@ mod tests {
         assert_eq!(REACTIVE_THEMES.len(), 27);
         assert!(REACTIVE_THEMES.iter().any(|t| t.id == "key_tesla_arc"));
         assert!(REACTIVE_THEMES.iter().any(|t| t.id == "key_zen_sand"));
+    }
+
+    #[test]
+    fn game_music_fusion_layers_spectrum_beats_and_palette_mix() {
+        let th = synthesize_context_theme("steam_4078430", "STAR WARS: Galactic Racer™", "steam", "game", "");
+        let snap = empty_snap();
+        let screen = ScreenColorSnapshot::default();
+        let wh = [[0.0f64; 21]; 6];
+        let whue = [[0.0f64; 21]; 6];
+        let inp = ControllerInputState::default();
+
+        let (base_kbd, _, _) = render_game_mechanics_frame(&th, &inp, &snap, &screen, &wh, &whue, 0.0, 1.0);
+
+        let loud_ms = crate::music::MusicSample {
+            level: 0.9,
+            beat: 0.85,
+            kick: 0.95,
+            snare: 0.85,
+            hihat: 0.90,
+            bass: 0.9,
+            mid: 0.8,
+            high: 0.85,
+            bands: [0.85; 8],
+            bands20: [0.85; 20],
+            active: true,
+        };
+        let magenta = Color::new(255, 0, 180);
+        let cyan = Color::new(0, 240, 255);
+        let sc = crate::music::SpectrumColorFrame {
+            col_base: [magenta; 20],
+            col_top: [cyan; 20],
+            highlight: Color::new(255, 250, 90),
+            pal: [magenta, cyan, Color::new(255, 200, 0), Color::new(12, 8, 24)],
+        };
+        let fusion_full = GameMusicFusionInput {
+            mode: "full".to_string(),
+            spectrum_mix: 0.75,
+            beat_mix: 0.9,
+            palette_mix: 0.65,
+            sample: loud_ms,
+            colors: sc,
+            bar_heights: [5.2; 21],
+            peaks: [5.5; 21],
+            active: true,
+        };
+
+        let (fused_kbd, _, _) = render_game_mechanics_frame_with_fusion(
+            &th, &inp, &snap, &screen, &wh, &whue, loud_ms.level, 1.0, Some(&fusion_full),
+        );
+        assert_ne!(fused_kbd[5 * 21 + 10], base_kbd[5 * 21 + 10], "spectrum underlay + palette mix must color bottom row");
+        assert_ne!(fused_kbd[0 * 21 + 10], base_kbd[0 * 21 + 10], "peak caps/snare/hihat must light top row");
+
+        // Beat mechanics alone should differ strongly from silent base
+        let fusion_beats = GameMusicFusionInput {
+            mode: "beat_mechanics".to_string(),
+            spectrum_mix: 0.0,
+            beat_mix: 1.0,
+            palette_mix: 0.0,
+            ..fusion_full.clone()
+        };
+        let (beats_kbd, _, _) = render_game_mechanics_frame_with_fusion(
+            &th, &inp, &snap, &screen, &wh, &whue, loud_ms.level, 1.0, Some(&fusion_beats),
+        );
+        assert_ne!(beats_kbd[2 * 21], base_kbd[2 * 21], "kick beat must drive podracer outer rail");
+
+        // Off mode stays identical to pure game frame at the same audio_level
+        let (base_loud, _, _) = render_game_mechanics_frame(&th, &inp, &snap, &screen, &wh, &whue, loud_ms.level, 1.0);
+        let fusion_off = GameMusicFusionInput {
+            mode: "off".to_string(),
+            ..fusion_full
+        };
+        let (off_kbd, _, _) = render_game_mechanics_frame_with_fusion(
+            &th, &inp, &snap, &screen, &wh, &whue, loud_ms.level, 1.0, Some(&fusion_off),
+        );
+        assert_eq!(off_kbd, base_loud, "off fusion must leave game frame unchanged");
     }
 }

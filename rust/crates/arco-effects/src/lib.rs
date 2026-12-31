@@ -2,6 +2,7 @@ pub mod builtins;
 pub mod engine;
 pub mod game_profiles;
 pub mod key_tracker;
+pub mod modifiers;
 pub mod music;
 pub mod reactive;
 pub mod reactive_touch;

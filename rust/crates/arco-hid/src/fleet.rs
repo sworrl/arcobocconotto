@@ -281,7 +281,7 @@ impl Fleet {
                     let cur_m = sm[i][0].max(sm[i][1]).max(sm[i][2]);
                     let tgt_m = tr.max(tg).max(tb);
                     let alpha = if audio.is_music_effect {
-                        if tgt_m - cur_m > 12.0 { 0.98 } else if tgt_m > cur_m { 0.92 } else { 0.68 }
+                        if tgt_m - cur_m > 12.0 { 0.98 } else if tgt_m > cur_m { 0.92 } else { 0.78 }
                     } else if mode == SmoothMode::Reactive && zi == KEYBOARD_ZONE {
                         if tgt_m - cur_m > 42.0 { 0.84 } else { 0.20 }
                     } else if audio_active && tgt_m - cur_m > 30.0 {
@@ -292,6 +292,9 @@ impl Fleet {
                     sm[i][0] += (tr - sm[i][0]) * alpha;
                     sm[i][1] += (tg - sm[i][1]) * alpha;
                     sm[i][2] += (tb - sm[i][2]) * alpha;
+                    if audio.is_music_effect && tgt_m == 0.0 && sm[i][0].max(sm[i][1]).max(sm[i][2]) < 14.0 {
+                        sm[i] = [0.0, 0.0, 0.0];
+                    }
                 }
                 out.push(Color::new(
                     sm[i][0].clamp(0.0, 255.0).round() as u8,

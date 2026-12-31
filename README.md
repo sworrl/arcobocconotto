@@ -118,6 +118,7 @@ Steam games route through the reactive `game_generative` engine (`rust/crates/ar
 - **12 mechanics profiles**: `podracer`, `sim_racer`, `arena_racer`, `fps_tactical`, `fps_arena`, `mecha`, `souls_action`, `open_world_hybrid`, `space_flight`, `builder_tactical`, `trick_arcade`, and `chill_audio_table`.
 - **Steam artwork extraction**: reads local `<Steam>/appcache/librarycache/<appid>/` files (including nested hash subdirectories), filters neutral grays, and caches palettes per app ID.
 - **Live screen color sync (Windows)**: captures a `24x12` top-down DIBSection via Win32 GDI `COLORONCOLOR` `StretchBlt` at ~8 Hz only while a game effect is active, applies EMA smoothing, and falls back smoothly on dark frames.
+- **Game + Music Fusion**: Auto-Music yields to active games instead of switching away from them, and hands back to `music_spectrum` cleanly when you exit a game while music is still playing. Five modes (`full`, `spectrum_overlay`, `beat_mechanics`, `zone_split`, `off`) layer the live 20-band FFT underlay and peak caps beneath game mechanics, drive thrusters/perimeter shock/wave ripples from `kick`/`snare`/`hihat`, sync peripherals to beat energy, and blend dynamic album-art palettes (`game_music_spectrum_mix`, `game_music_beat_mix`, `game_music_palette_mix`). Trigger can be `any_audio` (default) or `media_only`.
 - **Local drives only**: `available_drives()` skips `DRIVE_REMOTE` network shares so offline mapped SMB drives never stall `games scan`.
 
 ## CLI (`rgbctl`)
@@ -146,6 +147,9 @@ rgbctl music motion reactive                   # static | drift | beat_shift | r
 rgbctl music speed 1.0                         # 0.1..3.0
 rgbctl music expand on                         # or off
 rgbctl music blend cyberpunk_city 35           # or off
+rgbctl music fusion full                       # full | spectrum_overlay | beat_mechanics | zone_split | off
+rgbctl music fusion_trigger any_audio          # any_audio | media_only
+rgbctl music fusion_mix 52 70 35               # spectrum% beat% palette%
 
 # External keyboards, ecosystems, and network strips
 rgbctl platforms status

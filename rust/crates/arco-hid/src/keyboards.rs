@@ -3,8 +3,8 @@ use arco_core::Color;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-use crate::hid_io::os::{open_hid_device, open_hid_device_overlapped, HidHandle};
-use crate::hid_io::{enumerate_hid_by_usage_page, HidCapsInfo};
+use crate::hid_io::os::{self, open_hid_device, open_hid_device_overlapped, open_hid_feature_device, HidHandle};
+use crate::hid_io::{enumerate_hid_by_usage_page, windows_hid_path_matches, HidCapsInfo};
 
 pub const WOOTING_VID_LEGACY: u16 = 0x03EB;
 pub const WOOTING_VID_MODERN: u16 = 0x31E3;
@@ -186,6 +186,10 @@ pub struct QmkOpenRgbDriver {
 impl QmkOpenRgbDriver {
     pub fn discover() -> Option<Self> {
         let cands = enumerate_hid_by_usage_page(QMK_RAW_USAGE_PAGE, Some(QMK_RAW_USAGE));
+        Self::probe_candidates(&cands)
+    }
+
+    pub(crate) fn probe_candidates(cands: &[HidCapsInfo]) -> Option<Self> {
         for info in cands {
             // Skip if not 32/64 byte raw HID endpoint
             if info.output_len > 0 && info.output_len < 32 {
@@ -331,6 +335,70 @@ pub fn detect_hid_lamparray_devices() -> Vec<DetectedHidDevice> {
             led_count: 0,
         })
         .collect()
+}
+
+/// Single-pass HID platform discovery avoiding 4 separate SetupAPI/hidraw enumerations.
+pub fn discover_all_hid_platforms(
+    want_wooting: bool,
+    want_qmk: bool,
+) -> (Option<WootingHidDriver>, Option<QmkOpenRgbDriver>, Vec<DetectedHidDevice>) {
+    let paths = os::enumerate_hid_paths();
+    let mut wooting: Option<WootingHidDriver> = None;
+    let mut qmk_cands: Vec<HidCapsInfo> = Vec::new();
+    let mut lamparrays: Vec<DetectedHidDevice> = Vec::new();
+
+    for path in &paths {
+        // Pre-filter Wooting by VID on Windows before opening handles unnecessarily.
+        let maybe_wooting = want_wooting
+            && wooting.is_none()
+            && (!cfg!(windows)
+                || windows_hid_path_matches(path, WOOTING_VID_MODERN, None)
+                || windows_hid_path_matches(path, WOOTING_VID_LEGACY, None));
+        let Ok(probe) = open_hid_feature_device(path) else {
+            continue;
+        };
+        let info = probe.info.clone();
+        drop(probe);
+
+        if maybe_wooting
+            && (info.usage_page == WOOTING_USAGE_PAGE_V2 || info.usage_page == WOOTING_USAGE_PAGE_V3)
+        {
+            if let Some(model) = wooting_model_name(info.vendor_id, info.product_id) {
+                if let Ok(handle) = open_hid_device(&info.path, false) {
+                    let small_packets = info.output_len > 0 && info.output_len <= 65;
+                    wooting = Some(WootingHidDriver {
+                        handle,
+                        model: model.to_string(),
+                        small_packets,
+                        last_write: Instant::now() - Duration::from_secs(1),
+                    });
+                }
+            }
+        }
+        if want_qmk
+            && info.usage_page == QMK_RAW_USAGE_PAGE
+            && info.usage == QMK_RAW_USAGE
+            && (info.output_len == 0 || info.output_len >= 32)
+        {
+            qmk_cands.push(info.clone());
+        }
+        if info.usage_page == HID_LAMPARRAY_USAGE_PAGE && info.usage == HID_LAMPARRAY_USAGE {
+            lamparrays.push(DetectedHidDevice {
+                name: format!("HID LampArray ({:04X}:{:04X})", info.vendor_id, info.product_id),
+                vendor_id: format!("0x{:04X}", info.vendor_id),
+                product_id: format!("0x{:04X}", info.product_id),
+                protocol: "hid_lamparray_0x59".to_string(),
+                led_count: 0,
+            });
+        }
+    }
+
+    let qmk = if want_qmk {
+        QmkOpenRgbDriver::probe_candidates(&qmk_cands)
+    } else {
+        None
+    };
+    (wooting, qmk, lamparrays)
 }
 
 /// Reduces a 21x6 keyboard matrix into left, center, and right zone colors

@@ -98,6 +98,30 @@ fn acquire_daemon_single_instance() -> Option<DaemonInstanceGuard> {
     Some(DaemonInstanceGuard(h))
 }
 
+#[cfg(windows)]
+fn enable_eco_qos() {
+    use core::ffi::c_void;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 struct DaemonCoordinator {
     engine: Arc<EffectEngine>,
     ws_hub: Arc<WsHub>,
@@ -187,6 +211,8 @@ pub fn run_bridge_forever(addr_opt: Option<&str>) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_BRIDGE_PORT}"));
+        #[cfg(windows)]
+        enable_eco_qos();
         ensure_copilot_started();
         ensure_controller_tracker_started();
         let bridge = BridgeServer::start(&bind_addr)?;
@@ -215,6 +241,8 @@ pub async fn run_server_async() -> Result<()> {
             return Ok(());
         }
     };
+    #[cfg(windows)]
+    enable_eco_qos();
     log_daemon("Starting arcobocconotto daemon");
     let rt_handle = tokio::runtime::Handle::current();
 
@@ -250,10 +278,8 @@ pub async fn run_server_async() -> Result<()> {
         let eng = Arc::clone(&engine);
         let stop = Arc::clone(&audio_stop);
         rt_handle.spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(18));
             let mut zero_sent = false;
             while !stop.load(Ordering::Relaxed) {
-                ticker.tick().await;
                 if !has_active_playback_stream() {
                     if !zero_sent {
                         let mut idle = cap.get_state();
@@ -264,8 +290,10 @@ pub async fn run_server_async() -> Result<()> {
                         eng.push_audio_state(idle);
                         zero_sent = true;
                     }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
+                tokio::time::sleep(Duration::from_millis(18)).await;
                 let mut aud = cap.get_state();
                 let stale = aud
                     .last_update
